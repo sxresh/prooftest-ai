@@ -1,0 +1,213 @@
+# ProofTest AI API Contracts
+
+> **Status:** This document separates approved MVP behavior from the proposed HTTP contract. `MVP_DECISIONS.md` is authoritative. The health endpoint is implemented; analysis, history, authentication, and deletion endpoints are not implemented.
+
+## Conventions and approved behavior
+
+- Versioned API prefix: `/api/v1`. JSON uses UTF-8 and `snake_case`.
+- Every analysis/history operation requires an authenticated user, with ownership enforced by the backend. OIDC provider and session mechanics are unresolved; see **Authentication decisions** below.
+- The initial source input is one text `.py` file. The request body limit is 320 KiB; source limits are 256 KiB and 10,000 lines. Result limits are 100 findings, 10 suggestions, and 256 KiB total response size, with bounded messages.
+- Analysis is synchronous. The aggregate AST-plus-Ruff wall-clock deadline is five seconds. The full API operation has a separate twenty-second deadline. The analysis engine currently has separate AST and Ruff timeout settings; integration must enforce the aggregate requirement.
+- Static findings are deterministic and retain rule/origin provenance. AI suggestions are separate, advisory output. AI assistance is opt-in, defaults to `false`, and static analysis remains available without Gemini.
+- Never return or persist submitted source, credentials, stack traces, raw provider responses, or internal exception details. Do not execute submitted code.
+- **Approved quotas:** 5 requests per user in any rolling 60-second window and 60 per user per UTC calendar day. Every authenticated `POST /api/v1/analyses` attempt is evaluated before body validation, including malformed JSON and oversized bodies. If under quota, record it exactly once before parsing/validating the body; malformed, oversized, unsupported, timed-out, and other failed attempts count. If over quota, return `429` and do not insert another counted attempt. Failed-attempt metadata is retained for 24 hours; completed results are retained for 30 days. AI quotas are 20 assisted analyses per user per day and 100 calls application-wide per day; the provisional monthly spend ceiling is $10. Runtime enforcement is not implemented.
+- At most one analysis may be active per user. The HTTP response for a concurrent request while another analysis is active is not specified by the approved decisions.
+
+## Endpoints
+
+| Method and path | Purpose | Approval / response |
+| --- | --- | --- |
+| `GET /health` | Liveness response without secrets | Implemented: `200` and `{"status":"ok"}` |
+| `POST /api/v1/analyses` | Synchronously analyze a text Python file | **Approved:** successful synchronous analysis returns `201 Created`. Other status/error mappings below remain proposed unless explicitly marked approved |
+| `GET /api/v1/analyses` | List the authenticated user's completed analysis history | Owner filtering is approved; pagination parameters and item shape are **PROPOSED** |
+| `GET /api/v1/analyses/{analysis_id}` | Retrieve an owned completed analysis and its findings/suggestions | Ownership is approved; `200`/`404` behavior is **PROPOSED** |
+| `DELETE /api/v1/analyses/{analysis_id}` | Delete an owned analysis and its findings/suggestions | Deletion and cascade behavior are approved; `204`/`404` behavior is **PROPOSED** |
+
+Do not add project, code-execution, GitHub write-back, Gemini, or background-job endpoints in this milestone. Failed-attempt rows are internal quota/accounting metadata and are not successful history entries.
+
+## Proposed create-analysis request
+
+The input fields below follow the approved single-file text-source scope and AI opt-in default. Validation details for the envelope remain subject to the unresolved HTTP error mapping.
+
+```json
+{
+  "source": {
+    "kind": "text",
+    "filename": "example.py",
+    "source_text": "def add(a, b):\n    return a + b\n"
+  },
+  "include_ai_explanation": false
+}
+```
+
+**Proposed request handling:** authenticate and evaluate quota before reading/parsing/validating the body. Record an under-quota attempt once before body validation, including malformed JSON and oversized bodies. This requires the request boundary to enforce authentication and quota before framework body parsing; do not rely on a route-level Pydantic validation hook that runs after parsing. Over-quota requests receive `429` without another attempt row. Failed-attempt rows retain only approved safe metadata for 24 hours and never `source_text`. Source syntax errors are valid text input to the static analyzer, not malformed request envelopes.
+
+## Proposed successful response
+
+**Proposed response fields; successful POST status `201 Created` is approved.** The response preserves the engine mapping and approved deterministic/AI separation. `request_id` is a per-HTTP-request correlation identifier used in errors/log correlation; it is not an `analysis_id` and is not the persisted analysis primary key. Successful analysis responses use `analysis_id`; the proposed `an_`/`fd_` UUIDv4 prefixes remain recommendations. Never include submitted source text, credentials, raw provider responses, or internal exceptions in any response.
+
+```json
+{
+  "request_id": "req_0a89...",
+  "analysis_id": "an_550e8400-e29b-41d4-a716-446655440000",
+  "status": "completed",
+  "created_at": "2026-11-12T10:30:00Z",
+  "completed_at": "2026-11-12T10:30:01Z",
+  "filename": "example.py",
+  "ruff_status": "completed",
+  "ruff_message": null,
+  "findings_truncated": false,
+  "findings": [
+    {
+      "finding_id": "fd_550e8400-e29b-41d4-a716-446655440001",
+      "category": "static_analysis",
+      "rule_id": "AST100",
+      "origin": "python_ast",
+      "title": "Function 'add' has no docstring",
+      "message": "Add a docstring describing the function's purpose and behavior.",
+      "severity": "info",
+      "file_path": "example.py",
+      "line_start": 1,
+      "line_end": 1,
+      "column_start": 1,
+      "source_location": "example.py:1:1"
+    }
+  ],
+  "suggestions": [],
+  "ai_assistance": {
+    "status": "not_requested",
+    "code": null
+  }
+}
+```
+
+Mapping: engine `source_name` supplies the filename/path; each finding maps its `rule_id`, `origin`, `title`, `description` to `message`, `severity`, line, column, and source location. The engine supplies one line per finding, so the proposed `line_start` and `line_end` are equal. Include `findings_truncated` so the response reports the engine's finding ceiling. Do not combine AI output with deterministic findings.
+
+**Team-approved suggestion structure:** As part of the finalized API contract approved by all six team members, suggestions are advisory AI output, separate from deterministic static-analysis findings, and carry AI model provenance. The public fields are `suggestion_id`, `text`, `advisory`, and `model_identifier`; `advisory` must always be `true`. Suggestion IDs use the approved `sg_` prefix. This approval is recorded in `MVP_DECISIONS.md`; no individual names or dates are recorded.
+
+```json
+{
+  "suggestion_id": "sg_550e8400-e29b-41d4-a716-446655440002",
+  "text": "Consider adding a test for the empty-input case.",
+  "advisory": true,
+  "model_identifier": "gemini-model"
+}
+```
+
+**Proposed externally visible AI states:** `not_requested`, `completed`, and `unavailable`. Database state `pending` is internal and must not be returned by a completed synchronous API response. When AI was requested but is not configured, rate-limited, or fails, recommend preserving the successful static result and returning `status: "unavailable"`; `code: "not_configured"` is one proposed stable code, and the final unavailable-code set requires approval. Do not make a provider call when Gemini is not configured. The approved one-call-per-analysis policy means an uncertain provider outcome retains its reservation as `unknown` and is not retried for that analysis.
+
+The response is a strict allowlist of documented fields. It must never serialize source text, credentials, authorization data, raw provider responses, stack traces, worker details, or internal exceptions. `ruff_message` and finding/suggestion text must be bounded and sanitized.
+
+## Failed attempts, quotas, and errors
+
+**Approved accounting:** Authenticate first, then evaluate quota before body parsing/validation. Every under-quota authenticated POST is recorded once before validation, including malformed JSON and oversized bodies. Unsupported, timed-out, and other failed admitted attempts also count once. Retain failed-attempt metadata for 24 hours; do not persist source text. A request rejected because quota is already exceeded receives `429` and is not inserted as another counted attempt. Failed-attempt rows are not successful history records and are not listed in successful analysis history.
+
+The approved request quotas are 5 per user in a rolling 60-second window and 60 per user per UTC calendar day.
+
+The following status mapping is a **proposal requiring team approval**, except successful synchronous POST `201 Created` and quota-exceeded `429`, which are approved. **Syntax-error behavior remains proposed:** recommend `201 Created` with a completed analysis containing `PY-SYNTAX` and Ruff skipped. A failed admitted attempt should return a safe error body containing `request_id`; it should not expose its internal persisted attempt ID as `analysis_id`. A `request_id` identifies this HTTP request; an `analysis_id` identifies a successfully created/retrievable analysis. They are distinct values and purposes. The approved error object has exactly `code`, `message`, and `request_id`; do not include `details` or additional fields. Error messages must be fixed, safe, and server-generated, never copied from submitted data, credentials, exceptions, or provider responses.
+
+```json
+{
+  "error": {
+    "code": "invalid_request",
+    "message": "The request is invalid.",
+    "request_id": "req_..."
+  }
+}
+```
+
+| Scenario | Recommended response (proposed unless marked approved) |
+| --- | --- |
+| Malformed JSON / invalid JSON syntax | `400 invalid_request`; the admitted attempt was already counted and is persisted as failed |
+| HTTP body above 320 KiB, source above 256 KiB, or more than 10,000 lines | `413 request_too_large`; admitted attempt is counted and failed metadata retained |
+| Invalid request envelope, unsupported source kind/extension, or unsafe filename | `422 invalid_input`; admitted attempt is counted and failed metadata retained |
+| Request quota already exceeded | `429 rate_limit_exceeded` (**approved status**); no additional counted attempt row |
+| Another analysis is active for this user | `409 analysis_already_active`; count this under-quota request as an attempt and persist safe failure metadata |
+| Valid Python text with syntax errors | **Proposed:** `201 Created` completed analysis containing `PY-SYNTAX`; Ruff skipped. The general successful POST status is approved; syntax-error treatment still requires team approval |
+| AST worker timeout within static-analysis stage | `503 analysis_timeout`; persist safe failed-attempt metadata; never exceed the aggregate five-second analysis budget |
+| Unexpected worker failure | `500 analysis_failed`; persist safe failed-attempt metadata; generic message only |
+| Overall API operation reaches its separate 20-second deadline | `504 request_timeout`; persist safe failed-attempt metadata where the process can finalize it; no background continuation |
+| Authentication failure | Recommend `401 unauthenticated`; no attempt is counted before authentication succeeds. Authentication protocol remains unresolved |
+| Missing or another user's analysis | Recommend non-disclosing `404 not_found`; ownership-filtered query required |
+| Gemini requested but unavailable/quota-limited/provider-failed | `201` static analysis result with `ai_assistance.status: "unavailable"`; no source or provider internals in error fields |
+
+Proposed examples for a persisted failed attempt and a quota rejection:
+
+```json
+{
+  "error": {
+    "code": "invalid_request",
+    "message": "The request is invalid.",
+    "request_id": "req_7b1d..."
+  }
+}
+```
+
+```json
+{
+  "error": {
+    "code": "rate_limit_exceeded",
+    "message": "The analysis request limit has been reached.",
+    "request_id": "req_9c22..."
+  }
+}
+```
+
+These bodies intentionally omit `analysis_id`: failed-attempt row IDs are internal persistence identifiers, whereas `request_id` correlates the HTTP response. The error object has no `details` field, preventing arbitrary user-controlled or internal text from passing through this channel.
+
+Never expose source, credentials, stack traces, worker details, or raw provider errors. Successful synchronous POST `201 Created` and quota-exceeded `429` are approved. The syntax-error behavior and other listed status mappings/error codes remain recommendations requiring team review.
+
+## History, ownership, and deletion
+
+Every history/detail/delete operation requires authentication and must constrain the database query by the current user's ID. Deleting an analysis removes its findings and suggestions; the usage ledger is retained with `analysis_id` set to null. No project IDs or source excerpts are returned. Failed attempt rows are not listed as successful analyses.
+
+**Proposed history contract; requires approval:** `GET /api/v1/analyses?limit=20&cursor=...`, with default limit 20, maximum 50, keyset order `created_at DESC, analysis_id DESC`, and an opaque cursor. Return only completed analyses owned by the authenticated user. Failed attempts are excluded. Proposed response:
+
+```json
+{
+  "items": [
+    {
+      "analysis_id": "an_550e8400-e29b-41d4-a716-446655440000",
+      "status": "completed",
+      "filename": "example.py",
+      "created_at": "2026-11-12T10:30:00Z",
+      "completed_at": "2026-11-12T10:30:01Z",
+      "finding_count": 1,
+      "suggestion_count": 0,
+      "ruff_status": "completed",
+      "findings_truncated": false,
+      "ai_status": "not_requested"
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+History contains no source text, credentials, or excerpts. Exact pagination limits, cursor encoding, item fields, and `404` choice for missing/foreign IDs remain proposals until approved.
+
+**Proposed detail/delete behavior:** `GET /api/v1/analyses/{analysis_id}` returns `200` and the same full response shape as a successful POST; return a non-disclosing `404` for missing or not-owned IDs. `DELETE /api/v1/analyses/{analysis_id}` returns `204` with no body; recommend `404` for missing or not-owned IDs. Deletion removes findings/suggestions according to the approved cascade and retains the detached aggregate usage ledger as documented in the database design. Exact status behavior requires approval.
+
+Completed results follow the approved 30-day retention period. Failed-attempt metadata follows the approved 24-hour retention period and is not successful history. Expired rows must not be exposed as retained history; cleanup behavior is a persistence/runtime responsibility.
+
+## Approved authentication contract
+
+All six team members approved Google OIDC Authorization Code Flow with PKCE S256, identity mapping by issuer plus subject, and server-side browser sessions. This records design approval only; the endpoints are not yet implemented. The browser never receives Google access or ID tokens.
+
+| Endpoint | Approved behavior |
+| --- | --- |
+| `GET /auth/login` | Begin a Google OIDC authorization transaction with state, nonce, PKCE, and a unique browser-binding cookie for that transaction. |
+| `GET /auth/callback` | Validate and consume the matching transaction once, validate the OIDC response, map issuer + subject, and establish an application session. |
+| `GET /auth/csrf` | Require a valid authenticated session and return its HMAC-derived CSRF token. Must not create or extend a session. Return `Cache-Control: no-store, private`, `Pragma: no-cache`, and `Vary: Cookie`; allow only the configured frontend origin. |
+| `POST /auth/logout` | Require the session-bound CSRF token and revoke the current session; clear its cookie. |
+
+The approved session token is 32 cryptographically random bytes; only its SHA-256 hash is stored. The session cookie is Secure, HttpOnly, SameSite=Lax, host-only, and Path `/`. Session lifetime is 30 minutes idle and 12 hours absolute. HMAC-derived CSRF tokens use a current key with previous-key overlap; if concurrent key rotation prevents safe validation/update, fail closed and require CSRF bootstrap/retry or reauthentication rather than accepting an unverifiable token. Same-origin deployment is preferred. No five-per-browser OIDC transaction limit applies; each transaction uses its own browser-binding cookie and expires after 10 minutes.
+
+The OIDC callback must use a fixed redirect URI and fixed post-login destination. Do not accept caller-provided user IDs or return URLs. Authentication failures must use fixed safe messages and must not reveal provider, database, token, or exception details. Existing API error shape rules apply where an HTTP error response is returned.
+
+These choices do not approve GitHub authorization behavior. GitHub input remains disabled until its permission flow is decided. No authentication route or service is implemented by this contract update.
+
+## Versioning and deadlines
+
+Use `/api/v1` for this API. The compatibility/deprecation window remains unresolved.
+
+The five-second AST-plus-Ruff aggregate wall-clock limit is a requirement for the whole static-analysis stage, not five seconds per component. The 20-second full API-operation deadline is separate and must not relax the static-analysis limit. Implementation must share a monotonic deadline across AST and Ruff and safely stop/reap work at expiry; this is not implemented by this document.

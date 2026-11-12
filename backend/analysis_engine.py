@@ -1,0 +1,568 @@
+"""Static Python source analysis using the AST module and Ruff's CLI."""
+
+from __future__ import annotations
+
+import ast
+import json
+import math
+import multiprocessing
+import pickle
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path, PureWindowsPath
+from typing import Any
+
+DEFAULT_MAX_SOURCE_BYTES = 256 * 1024
+DEFAULT_MAX_SOURCE_LINES = 10_000
+DEFAULT_MAX_FINDINGS = 100
+DEFAULT_RUFF_TIMEOUT_SECONDS = 5.0
+DEFAULT_AST_TIMEOUT_SECONDS = 5.0
+DEFAULT_MAX_RUFF_OUTPUT_BYTES = 1024 * 1024
+
+
+class AnalysisInputError(ValueError):
+    """Raised when source or source metadata is not supported."""
+
+
+class SourceTooLargeError(AnalysisInputError):
+    """Raised when source exceeds an approved size or line limit."""
+
+
+class AnalysisWorkerError(RuntimeError):
+    """Raised when isolated AST parsing times out or fails."""
+
+    def __init__(self, code: str, message: str, worker_pid: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.worker_pid = worker_pid
+
+
+class RuffStatus(str, Enum):
+    """Outcome of the optional Ruff subprocess invocation."""
+
+    COMPLETED = "completed"
+    SKIPPED_EMPTY = "skipped_empty"
+    SKIPPED_SYNTAX_ERROR = "skipped_syntax_error"
+    UNAVAILABLE = "unavailable"
+    TIMED_OUT = "timed_out"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class AnalysisConfig:
+    """Resource limits and executable selection for one analysis request."""
+
+    max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES
+    max_source_lines: int = DEFAULT_MAX_SOURCE_LINES
+    max_findings: int = DEFAULT_MAX_FINDINGS
+    ruff_timeout_seconds: float = DEFAULT_RUFF_TIMEOUT_SECONDS
+    ast_timeout_seconds: float = DEFAULT_AST_TIMEOUT_SECONDS
+    max_ruff_output_bytes: int = DEFAULT_MAX_RUFF_OUTPUT_BYTES
+    ruff_executable: str = "ruff"
+
+    def __post_init__(self) -> None:
+        if self.max_source_bytes < 1:
+            raise ValueError("max_source_bytes must be positive")
+        if self.max_source_lines < 1:
+            raise ValueError("max_source_lines must be positive")
+        if self.max_findings < 1:
+            raise ValueError("max_findings must be positive")
+        if not math.isfinite(self.ruff_timeout_seconds) or self.ruff_timeout_seconds <= 0:
+            raise ValueError("ruff_timeout_seconds must be a finite positive number")
+        if not math.isfinite(self.ast_timeout_seconds) or self.ast_timeout_seconds <= 0:
+            raise ValueError("ast_timeout_seconds must be a finite positive number")
+        if self.max_ruff_output_bytes < 1:
+            raise ValueError("max_ruff_output_bytes must be positive")
+        if not self.ruff_executable.strip():
+            raise ValueError("ruff_executable must not be empty")
+
+
+@dataclass(frozen=True)
+class Finding:
+    """Normalized, source-located static-analysis finding."""
+
+    rule_id: str
+    title: str
+    description: str
+    severity: str
+    line_number: int
+    column_number: int
+    source_location: str
+    origin: str
+
+
+@dataclass(frozen=True)
+class AnalysisResult:
+    """Analysis output, including whether Ruff completed successfully."""
+
+    source_name: str
+    findings: tuple[Finding, ...]
+    ruff_status: RuffStatus
+    ruff_message: str | None = None
+    findings_truncated: bool = False
+
+
+@dataclass(frozen=True)
+class _RuffResult:
+    findings: tuple[Finding, ...]
+    status: RuffStatus
+    message: str | None = None
+
+
+@dataclass(frozen=True)
+class _AstResult:
+    findings: tuple[Finding, ...]
+    syntax_error: tuple[int, int, str] | None = None
+    parse_failed: bool = False
+
+
+def _ast_worker(source: str, source_name: str, max_findings: int, sender: Any) -> None:
+    """Parse source in a spawned process; this worker never imports submitted code."""
+    try:
+        try:
+            tree = ast.parse(source, filename=source_name, mode="exec")
+        except SyntaxError as error:
+            sender.send(
+                (
+                    "syntax",
+                    max(error.lineno or 1, 1),
+                    max(error.offset or 1, 1),
+                    _truncate(error.msg, 300),
+                )
+            )
+            return
+        except (RecursionError, ValueError):
+            sender.send(("parse_error",))
+            return
+        findings = _find_missing_function_docstrings(tree, source, source_name)
+        findings.sort(
+            key=lambda finding: (finding.line_number, finding.column_number, finding.rule_id)
+        )
+        sender.send(("ok", tuple(findings[: max_findings + 1])))
+    except (
+        AttributeError,
+        EOFError,
+        OSError,
+        OverflowError,
+        pickle.PicklingError,
+        RecursionError,
+        TypeError,
+        ValueError,
+    ):
+        # Do not leak source or worker internals through the IPC channel.
+        try:
+            sender.send(("worker_error",))
+        except (
+            AttributeError,
+            EOFError,
+            OSError,
+            pickle.PicklingError,
+            TypeError,
+            ValueError,
+        ):
+            pass
+    finally:
+        try:
+            sender.close()
+        except (OSError, ValueError):
+            pass
+
+
+def _parse_in_worker(source: str, source_name: str, config: AnalysisConfig) -> _AstResult:
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    process = context.Process(
+        target=_ast_worker,
+        args=(source, source_name, config.max_findings, sender),
+        daemon=True,
+    )
+    deadline = time.monotonic() + config.ast_timeout_seconds
+    try:
+        process.start()
+        sender.close()
+        worker_pid = process.pid
+        if not receiver.poll(max(0.0, deadline - time.monotonic())):
+            raise AnalysisWorkerError(
+                "ast_timeout", "AST analysis exceeded its time limit.", worker_pid
+            )
+        try:
+            message = receiver.recv()
+        except (EOFError, OSError) as error:
+            raise AnalysisWorkerError(
+                "ast_worker_failed", "AST analysis worker failed.", worker_pid
+            ) from error
+        process.join(timeout=max(0.0, deadline - time.monotonic()))
+        if process.is_alive():
+            raise AnalysisWorkerError(
+                "ast_timeout", "AST analysis exceeded its time limit.", worker_pid
+            )
+        if not isinstance(message, tuple) or not message:
+            raise AnalysisWorkerError(
+                "ast_worker_failed", "AST analysis worker returned invalid output.", worker_pid
+            )
+        if message[0] == "syntax":
+            return _AstResult((), (message[1], message[2], message[3]))
+        if message[0] == "parse_error":
+            return _AstResult((), parse_failed=True)
+        if message[0] != "ok" or not isinstance(message[1], tuple):
+            raise AnalysisWorkerError(
+                "ast_worker_failed", "AST analysis worker failed.", worker_pid
+            )
+        return _AstResult(message[1])
+    except AnalysisWorkerError:
+        raise
+    except (OSError, RuntimeError, EOFError) as error:
+        raise AnalysisWorkerError(
+            "ast_worker_failed", "AST analysis worker could not start or communicate.", process.pid
+        ) from error
+    finally:
+        receiver.close()
+        try:
+            sender.close()
+        except OSError:
+            pass
+        _stop_process(process)
+
+
+def _stop_process(process: Any) -> None:
+    if process.pid is None:
+        return
+    if process.is_alive():
+        process.terminate()
+        process.join(timeout=0.2)
+    if process.is_alive() and hasattr(process, "kill"):
+        process.kill()
+        process.join(timeout=0.2)
+    try:
+        if not process.is_alive():
+            process.close()
+    except ValueError:
+        pass
+
+
+def analyze_source(
+    source: str,
+    source_name: str = "source.py",
+    *,
+    config: AnalysisConfig | None = None,
+) -> AnalysisResult:
+    """Analyze Python text without importing or executing the submitted source.
+
+    Python's AST parser runs in an isolated spawned process. Ruff receives a temporary ``.py`` file
+    through a shell-free subprocess invocation with configuration discovery and
+    cache reads disabled. The temporary directory is removed on every exit path.
+    """
+
+    analysis_config = config or AnalysisConfig()
+    display_name = _normalize_source_name(source_name)
+    encoded_source = _encode_source(source, analysis_config.max_source_bytes)
+    _enforce_source_limits(source, encoded_source, analysis_config)
+
+    if not source.strip():
+        empty_finding = Finding(
+            rule_id="INPUT000",
+            title="Empty source",
+            description="No Python source was provided.",
+            severity="info",
+            line_number=1,
+            column_number=1,
+            source_location=_source_location(display_name, 1, 1),
+            origin="analysis_engine",
+        )
+        return AnalysisResult(
+            source_name=display_name,
+            findings=(empty_finding,),
+            ruff_status=RuffStatus.SKIPPED_EMPTY,
+        )
+
+    ast_result = _parse_in_worker(source, display_name, analysis_config)
+    if ast_result.syntax_error is not None:
+        line_number, column_number, error_message = ast_result.syntax_error
+        syntax_finding = Finding(
+            rule_id="PY-SYNTAX",
+            title="Invalid Python syntax",
+            description=f"Syntax error: {_truncate(error_message, 300)}",
+            severity="error",
+            line_number=line_number,
+            column_number=column_number,
+            source_location=_source_location(display_name, line_number, column_number),
+            origin="python_ast",
+        )
+        return AnalysisResult(
+            source_name=display_name,
+            findings=(syntax_finding,),
+            ruff_status=RuffStatus.SKIPPED_SYNTAX_ERROR,
+        )
+    if ast_result.parse_failed:
+        parse_finding = Finding(
+            rule_id="PY-PARSE",
+            title="Source could not be parsed safely",
+            description="The source is too complex or contains unsupported characters.",
+            severity="error",
+            line_number=1,
+            column_number=1,
+            source_location=_source_location(display_name, 1, 1),
+            origin="python_ast",
+        )
+        return AnalysisResult(display_name, (parse_finding,), RuffStatus.SKIPPED_SYNTAX_ERROR)
+
+    findings = list(ast_result.findings)
+    ruff_result = _run_ruff(source, display_name, analysis_config)
+    findings.extend(ruff_result.findings)
+    findings.sort(
+        key=lambda finding: (
+            finding.line_number,
+            finding.column_number,
+            finding.origin,
+            finding.rule_id,
+            finding.title,
+        )
+    )
+
+    truncated = len(findings) > analysis_config.max_findings
+    bounded_findings = tuple(findings[: analysis_config.max_findings])
+    return AnalysisResult(
+        source_name=display_name,
+        findings=bounded_findings,
+        ruff_status=ruff_result.status,
+        ruff_message=ruff_result.message,
+        findings_truncated=truncated,
+    )
+
+
+def _normalize_source_name(source_name: str) -> str:
+    if not isinstance(source_name, str) or not source_name:
+        raise AnalysisInputError("source_name must be a non-empty relative .py path")
+    if len(source_name) > 512 or any(
+        ord(character) < 32 or ord(character) == 127 for character in source_name
+    ):
+        raise AnalysisInputError("source_name contains unsupported characters or is too long")
+
+    normalized = source_name.replace("\\", "/")
+    windows_path = PureWindowsPath(source_name)
+    path_parts = normalized.split("/")
+    if (
+        normalized.startswith("/")
+        or windows_path.drive
+        or windows_path.is_absolute()
+        or any(part in {"", ".", ".."} for part in path_parts)
+        or not path_parts[-1].endswith(".py")
+    ):
+        raise AnalysisInputError("source_name must be a safe relative .py path")
+    return normalized
+
+
+def _encode_source(source: str, maximum_bytes: int) -> bytes:
+    if not isinstance(source, str):
+        raise AnalysisInputError("source must be text")
+    if len(source) > maximum_bytes:
+        raise SourceTooLargeError(f"source exceeds the {maximum_bytes}-byte limit")
+    try:
+        encoded_source = source.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise AnalysisInputError("source must contain valid Unicode text") from error
+    if len(encoded_source) > maximum_bytes:
+        raise SourceTooLargeError(f"source exceeds the {maximum_bytes}-byte limit")
+    return encoded_source
+
+
+def _enforce_source_limits(
+    source: str,
+    encoded_source: bytes,
+    config: AnalysisConfig,
+) -> None:
+    if len(encoded_source) > config.max_source_bytes:
+        raise SourceTooLargeError(f"source exceeds the {config.max_source_bytes}-byte limit")
+    if len(source.splitlines()) > config.max_source_lines:
+        raise SourceTooLargeError(f"source exceeds the {config.max_source_lines}-line limit")
+
+
+def _find_missing_function_docstrings(
+    syntax_tree: ast.AST,
+    source: str,
+    source_name: str,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    source_lines = source.splitlines()
+    for node in ast.walk(syntax_tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if ast.get_docstring(node) is not None:
+            continue
+
+        line_number = max(getattr(node, "lineno", 1), 1)
+        byte_column = max(getattr(node, "col_offset", 0), 0)
+        column_number = _human_column(source_lines, line_number, byte_column)
+        function_name = _truncate(node.name, 80)
+        title = f"Function '{function_name}' has no docstring"
+        findings.append(
+            Finding(
+                rule_id="AST100",
+                title=title,
+                description="Add a docstring describing the function's purpose and behavior.",
+                severity="info",
+                line_number=line_number,
+                column_number=column_number,
+                source_location=_source_location(source_name, line_number, column_number),
+                origin="python_ast",
+            )
+        )
+    return findings
+
+
+def _human_column(source_lines: list[str], line_number: int, byte_column: int) -> int:
+    if line_number > len(source_lines):
+        return byte_column + 1
+    encoded_line = source_lines[line_number - 1].encode("utf-8")
+    prefix = encoded_line[:byte_column].decode("utf-8", errors="ignore")
+    return len(prefix) + 1
+
+
+def _run_ruff(source: str, source_name: str, config: AnalysisConfig) -> _RuffResult:
+    try:
+        with tempfile.TemporaryDirectory(prefix="prooftest-ai-ruff-") as temp_directory:
+            temporary_directory = Path(temp_directory)
+            source_path = temporary_directory / "submitted_source.py"
+            source_path.write_text(source, encoding="utf-8")
+            command = [
+                config.ruff_executable,
+                "check",
+                "--isolated",
+                "--no-cache",
+                "--cache-dir",
+                str(temporary_directory / "cache"),
+                "--output-format",
+                "json",
+                str(source_path),
+            ]
+            try:
+                process = subprocess.Popen(
+                    command,
+                    cwd=temp_directory,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    shell=False,
+                )
+            except FileNotFoundError:
+                return _RuffResult((), RuffStatus.UNAVAILABLE, "Ruff executable was not found.")
+            except OSError:
+                return _RuffResult(
+                    (), RuffStatus.FAILED, "Ruff could not analyze the temporary source file."
+                )
+
+            output = bytearray()
+            overflow = threading.Event()
+
+            def collect_stdout() -> None:
+                assert process.stdout is not None
+                while chunk := process.stdout.read(8192):
+                    remaining = config.max_ruff_output_bytes - len(output)
+                    if remaining > 0:
+                        output.extend(chunk[:remaining])
+                    if len(chunk) > remaining:
+                        overflow.set()
+
+            reader = threading.Thread(target=collect_stdout, daemon=True)
+            reader.start()
+            deadline = time.monotonic() + config.ruff_timeout_seconds
+            timed_out = False
+            while process.poll() is None:
+                if overflow.is_set():
+                    process.terminate()
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    process.terminate()
+                    break
+                time.sleep(0.01)
+            try:
+                process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                if hasattr(process, "kill"):
+                    process.kill()
+                process.wait()
+            reader.join(timeout=1.0)
+            if process.stdout is not None:
+                process.stdout.close()
+            if overflow.is_set():
+                return _RuffResult(
+                    (),
+                    RuffStatus.FAILED,
+                    f"Ruff output exceeded the {config.max_ruff_output_bytes}-byte limit; findings are unavailable.",
+                )
+            if timed_out:
+                return _RuffResult(
+                    (), RuffStatus.TIMED_OUT, "Ruff analysis exceeded its time limit."
+                )
+            if reader.is_alive():
+                return _RuffResult(
+                    (), RuffStatus.FAILED, "Ruff output could not be collected safely."
+                )
+            if process.returncode not in (0, 1):
+                return _RuffResult((), RuffStatus.FAILED, "Ruff returned an analysis error.")
+            try:
+                diagnostics = json.loads(output.decode("utf-8", errors="replace") or "[]")
+                if not isinstance(diagnostics, list):
+                    raise TypeError("Ruff JSON output must be a list")
+                ruff_findings = tuple(
+                    _normalize_ruff_diagnostic(item, source_name)
+                    for item in diagnostics
+                    if isinstance(item, dict)
+                )
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return _RuffResult(
+                    (), RuffStatus.FAILED, "Ruff returned invalid structured output."
+                )
+            return _RuffResult(ruff_findings, RuffStatus.COMPLETED)
+    except OSError:
+        return _RuffResult((), RuffStatus.FAILED, "Ruff temporary source could not be prepared.")
+
+
+def _normalize_ruff_diagnostic(diagnostic: dict[str, Any], source_name: str) -> Finding:
+    rule_id = diagnostic.get("code")
+    if not isinstance(rule_id, str) or not rule_id:
+        rule_id = "RUFF"
+
+    message = diagnostic.get("message")
+    if not isinstance(message, str):
+        message = "Ruff reported a finding without a description."
+    description = _truncate(message, 500)
+    first_line = description.splitlines()[0] if description else "Ruff finding"
+    title = _truncate(f"{rule_id}: {first_line}", 120)
+
+    location = diagnostic.get("location")
+    if not isinstance(location, dict):
+        location = {}
+    line_number = _positive_integer(location.get("row"), default=1)
+    column_number = _positive_integer(location.get("column"), default=1)
+    severity = "error" if rule_id in {"E999", "F821", "F822", "F823"} else "warning"
+    return Finding(
+        rule_id=rule_id,
+        title=title,
+        description=description,
+        severity=severity,
+        line_number=line_number,
+        column_number=column_number,
+        source_location=_source_location(source_name, line_number, column_number),
+        origin="ruff",
+    )
+
+
+def _positive_integer(value: Any, *, default: int) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return default
+
+
+def _source_location(source_name: str, line_number: int, column_number: int) -> str:
+    return f"{source_name}:{line_number}:{column_number}"
+
+
+def _truncate(value: str, maximum_length: int) -> str:
+    if len(value) <= maximum_length:
+        return value
+    return value[: maximum_length - 1] + "…"
