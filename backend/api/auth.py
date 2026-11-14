@@ -10,6 +10,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from backend.api.schemas import APIErrorResponse
 from backend.security.google_oidc import GoogleOIDCError
+from backend.security.oidc_transactions import (
+    OIDCTransactionError,
+    browser_binding_cookie_name_from_state,
+)
+from backend.security.sessions import ABSOLUTE_LIFETIME
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
@@ -53,3 +58,155 @@ def login(request: Request) -> Response:
         samesite="lax",
     )
     return response
+
+
+def _callback_error(
+    request_id: str,
+    code: str,
+    message: str,
+    response_status: int,
+    cookie_name: str | None,
+) -> Response:
+    error = APIErrorResponse(error={"code": code, "message": message, "request_id": request_id})
+    response = JSONResponse(
+        status_code=response_status,
+        content=error.model_dump(mode="json"),
+    )
+    if cookie_name is not None:
+        response.delete_cookie(
+            key=cookie_name,
+            path="/",
+            secure=True,
+            httponly=True,
+            samesite="lax",
+        )
+    return response
+
+
+def _clear_transaction_cookie(response: Response, cookie_name: str) -> Response:
+    response.delete_cookie(
+        key=cookie_name,
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="lax",
+    )
+    return response
+
+
+@router.get(
+    "/callback",
+    responses={
+        status.HTTP_400_BAD_REQUEST: {"model": APIErrorResponse},
+        status.HTTP_502_BAD_GATEWAY: {"model": APIErrorResponse},
+        status.HTTP_503_SERVICE_UNAVAILABLE: {"model": APIErrorResponse},
+    },
+)
+def callback(request: Request) -> Response:
+    """Consume one OIDC transaction, verify identity, then establish a session."""
+    request_id = str(uuid4())
+    state_values = request.query_params.getlist("state")
+    state = state_values[0] if len(state_values) == 1 else ""
+    cookie_name = browser_binding_cookie_name_from_state(state)
+    if cookie_name is None:
+        return _callback_error(
+            request_id,
+            "invalid_authentication_request",
+            "Authentication request is invalid.",
+            status.HTTP_400_BAD_REQUEST,
+            None,
+        )
+
+    binding_value = request.cookies.get(cookie_name, "")
+    runtime = request.app.state.auth_runtime
+    try:
+        transaction = runtime.oidc_transactions.consume_transaction(state, binding_value)
+    except OIDCTransactionError:
+        return _callback_error(
+            request_id,
+            "invalid_authentication_request",
+            "Authentication request is invalid.",
+            status.HTTP_400_BAD_REQUEST,
+            cookie_name,
+        )
+    except SQLAlchemyError:
+        return _callback_error(
+            request_id,
+            "authentication_unavailable",
+            "Authentication is temporarily unavailable.",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            cookie_name,
+        )
+
+    if transaction is None:
+        return _callback_error(
+            request_id,
+            "invalid_authentication_request",
+            "Authentication request is invalid.",
+            status.HTTP_400_BAD_REQUEST,
+            cookie_name,
+        )
+
+    error_values = request.query_params.getlist("error")
+    if error_values:
+        if len(error_values) != 1 or not error_values[0]:
+            return _callback_error(
+                request_id,
+                "invalid_authentication_request",
+                "Authentication request is invalid.",
+                status.HTTP_400_BAD_REQUEST,
+                cookie_name,
+            )
+        origin = runtime.frontend_origin
+        return _clear_transaction_cookie(
+            RedirectResponse(f"{origin}/?auth=failed", status_code=status.HTTP_302_FOUND),
+            cookie_name,
+        )
+
+    code_values = request.query_params.getlist("code")
+    if len(code_values) != 1 or not code_values[0]:
+        return _callback_error(
+            request_id,
+            "invalid_authentication_request",
+            "Authentication request is invalid.",
+            status.HTTP_400_BAD_REQUEST,
+            cookie_name,
+        )
+
+    try:
+        identity = runtime.google_oidc.exchange_code_and_verify_identity(
+            code_values[0], transaction
+        )
+    except GoogleOIDCError:
+        return _callback_error(
+            request_id,
+            "authentication_provider_failed",
+            "Authentication could not be completed.",
+            status.HTTP_502_BAD_GATEWAY,
+            cookie_name,
+        )
+
+    try:
+        user_id = runtime.identities.get_or_create_user_id(identity.issuer, identity.subject)
+        session = runtime.sessions.create_session(user_id)
+    except SQLAlchemyError:
+        return _callback_error(
+            request_id,
+            "authentication_unavailable",
+            "Authentication is temporarily unavailable.",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            cookie_name,
+        )
+
+    origin = runtime.frontend_origin
+    response = RedirectResponse(f"{origin}/", status_code=status.HTTP_302_FOUND)
+    response.set_cookie(
+        key="__Host-pt_session",
+        value=session.session_token,
+        expires=session.created_at + ABSOLUTE_LIFETIME,
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="lax",
+    )
+    return _clear_transaction_cookie(response, cookie_name)

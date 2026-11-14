@@ -16,6 +16,7 @@ from sqlalchemy.orm import sessionmaker
 from backend.api.auth import router as auth_router
 from backend.core.config import Settings, get_settings
 from backend.persistence.database import create_database_engine, create_session_factory
+from backend.persistence.identities import IdentityService
 from backend.security.google_oidc import GoogleOIDCProvider
 from backend.security.oidc_transactions import OIDCTransactionService
 from backend.security.sessions import CSRFService, SessionService
@@ -28,8 +29,10 @@ class AuthRuntime:
 
     database_engine: Engine
     session_factory: sessionmaker[ORMSession]
+    frontend_origin: str
     oidc_transactions: OIDCTransactionService
     google_oidc: GoogleOIDCProvider
+    identities: IdentityService
     sessions: SessionService
     csrf: CSRFService
 
@@ -79,10 +82,12 @@ def create_app(
             application.state.auth_runtime = AuthRuntime(
                 database_engine=engine,
                 session_factory=factory,
+                frontend_origin=runtime_settings.frontend_origins[0],
                 oidc_transactions=OIDCTransactionService(
                     factory, PKCEVerifierCipher(runtime_settings.pkce_encryption_keys)
                 ),
                 google_oidc=provider,
+                identities=IdentityService(factory),
                 sessions=SessionService(factory, csrf_tokens),
                 csrf=CSRFService(factory, csrf_tokens),
             )
