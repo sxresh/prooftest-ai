@@ -1,6 +1,6 @@
 # ProofTest AI Security Design (Proposed)
 
-> **Status:** The six-member team approved the Milestone 4D authentication and session design recorded in `MVP_DECISIONS.md`. The Google OIDC provider adapter and OIDC transaction service are implemented. Authentication routes, user provisioning, session issuance, and application integration remain unimplemented. The requirements in `AGENTS.md` remain controlling.
+> **Status:** The six-member team approved the Milestone 4D authentication and session design recorded in `MVP_DECISIONS.md`. The Google OIDC provider adapter, OIDC transaction service, and authentication runtime configuration/composition are implemented. Authentication routes, user provisioning, session issuance, and HTTP application integration remain unimplemented. The requirements in `AGENTS.md` remain controlling.
 
 ## Security goals and boundaries
 
@@ -19,7 +19,7 @@ Treat user source, repository files, filenames, commit messages, test names, and
 - Gemini credentials remain server-side. Apply least privilege, timeouts, input/output limits, rate/usage limits, and safe provider error handling.
 - Protect browser sessions with HTTPS and appropriate secure cookie/CSRF controls if cookie authentication is chosen. CORS must allow only approved origins.
 
-**Still unresolved:** GitHub authorization mechanism and scopes; concrete provider credentials and deployment configuration; CSRF key storage/operational rotation schedule; and cleanup job cadence. These are implementation/operations details and do not change the approved authentication design. Account identity is issuer plus subject; no email-based linking is permitted.
+**Still unresolved:** GitHub authorization mechanism and scopes; production secret-delivery service and operational rotation ownership; and cleanup job cadence. Local/runtime authentication secrets are configured through environment variables as described below. These implementation/operations details do not change the approved authentication design. Account identity is issuer plus subject; no email-based linking is permitted.
 
 ## Secure code analysis
 
@@ -57,6 +57,26 @@ Never execute untrusted code in the FastAPI process, developer host, CI runner h
 - Use HTTPS in deployed environments. Minimize personal/source data, set retention/deletion rules before storing it, and restrict operational access.
 - Review dependencies and container images for provenance, maintenance, and known vulnerabilities. CI must not expose secrets to untrusted pull-request code.
 
+### Authentication runtime configuration
+
+`backend/core/config.py` loads these values from the process environment (and from an ignored project `.env` for local development). Startup rejects missing or malformed authentication configuration using fixed errors that do not include secret values. Importing the FastAPI module and calling `create_app()` do not load these values or contact PostgreSQL/Google; runtime objects are composed during the application lifespan. Creating the SQLAlchemy engine does not itself connect to PostgreSQL.
+
+| Variable | Format and purpose |
+| --- | --- |
+| `PROOFTEST_FRONTEND_ORIGINS` | Comma-separated exact serialized origins, with no path, query, fragment, credentials, default port, or trailing slash. Plain HTTP is accepted only for `localhost`, `127.0.0.1`, or `::1` development origins; deployed origins use HTTPS. |
+| `PROOFTEST_PKCE_FERNET_KEYS` | Comma-separated Fernet keys, current encryption key first and older decryption keys after it. |
+| `PROOFTEST_CSRF_CURRENT_KEY_ID` | Active key ID matching `[A-Za-z0-9_-]{1,32}`. |
+| `PROOFTEST_CSRF_KEYS_JSON` | JSON object from key ID to unpadded Base64URL encoding of at least 32 random key bytes. |
+| `PROOFTEST_CSRF_PREVIOUS_VALID_UNTIL_JSON` | JSON object from each non-active key ID to an ISO-8601 timezone-aware expiry. The configured overlap may not extend more than 12 hours beyond startup. |
+| `DATABASE_URL` | SQLAlchemy PostgreSQL URL used to create the engine; it is never included in settings representations or database errors. |
+| `GOOGLE_OIDC_CLIENT_ID` | Google OAuth client ID. |
+| `GOOGLE_OIDC_CLIENT_SECRET` | Google OAuth client secret; excluded from settings representations. |
+| `GOOGLE_OIDC_REDIRECT_URI` | Fixed configured HTTPS callback URI (localhost HTTP is permitted for local development by the provider adapter). |
+
+For local development, copy `.env.example` to the ignored `.env` and replace placeholders. Generate a Fernet key with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. Generate a CSRF key with `python -c "import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip('='))"`. Keep generated output out of source control and logs.
+
+Provision the same key set to every application instance through its environment. Production values must be injected by the protected deployment runtime from its approved secret-delivery mechanism; do not use a checked-in file or generate keys at process startup. For PKCE rotation, add the new Fernet key first and retain the former key for decryption until all transactions encrypted under it have expired (transactions last 10 minutes); then remove the old key. For CSRF rotation, set a new current key ID, retain the former key in `PROOFTEST_CSRF_KEYS_JSON`, and set its explicit validity expiry to no more than 12 hours after rotation; remove it after expiry. Deploy a consistent key-ring configuration across instances during rotation. The configuration mapping keeps secret loading behind a replaceable boundary so a dedicated secrets manager can be added later without changing the service interfaces; no such manager is implemented or selected here.
+
 ## Decisions and implementation prerequisites
 
-The Google OIDC provider adapter (metadata discovery, authorization-code exchange, and ID-token validation) and OIDC transaction service are implemented. Authentication routes, user provisioning, session issuance, and application integration remain unimplemented; session and CSRF primitives are not yet wired into those routes. The approved identity, session, CSRF, and transaction decisions remain in force. GitHub permission flow before GitHub input is enabled; AWS secret store/workload identity; operational rate-limit implementation; backup deletion timing; logging/monitoring; and incident response remain unresolved. Docker execution remains outside the approved MVP and requires a separate future scope decision.
+The Google OIDC provider adapter, OIDC transaction service, and authentication runtime configuration/composition are implemented. Authentication routes, user provisioning, session issuance, and HTTP integration remain unimplemented; the composed session and CSRF primitives are not yet wired into routes. The approved identity, session, CSRF, and transaction decisions remain in force. GitHub permission flow before GitHub input is enabled; production secrets-manager/workload-identity selection; operational rate-limit implementation; backup deletion timing; logging/monitoring; and incident response remain unresolved. Docker execution remains outside the approved MVP and requires a separate future scope decision.

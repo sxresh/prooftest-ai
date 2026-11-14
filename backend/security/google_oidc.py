@@ -79,15 +79,7 @@ class GoogleOIDCProvider:
         transport: httpx.BaseTransport | None = None,
         monotonic: Any = time.monotonic,
     ) -> None:
-        client_id = settings.google_oidc_client_id
-        client_secret = settings.google_oidc_client_secret
-        redirect_uri = settings.google_oidc_redirect_uri
-        if not client_id or not client_id.strip():
-            raise GoogleOIDCConfigurationError("Google OIDC client configuration is incomplete")
-        if not client_secret or not client_secret.strip():
-            raise GoogleOIDCConfigurationError("Google OIDC client configuration is incomplete")
-        if not redirect_uri or not self._valid_redirect_uri(redirect_uri):
-            raise GoogleOIDCConfigurationError("Google OIDC redirect URI is invalid")
+        client_id, client_secret, redirect_uri = self.validate_settings(settings)
 
         self._client_id = client_id
         self._client_secret = client_secret
@@ -108,6 +100,20 @@ class GoogleOIDCProvider:
         self._jwks_generation = 0
         self._jwks_successful_generation = 0
         self._negative_kid_cache: OrderedDict[str, float] = OrderedDict()
+
+    @classmethod
+    def validate_settings(cls, settings: Settings) -> tuple[str, str, str]:
+        """Validate required Google OIDC values without creating a client or doing I/O."""
+        client_id = settings.google_oidc_client_id
+        client_secret = settings.google_oidc_client_secret
+        redirect_uri = settings.google_oidc_redirect_uri
+        if not isinstance(client_id, str) or not client_id.strip():
+            raise GoogleOIDCConfigurationError("Google OIDC client configuration is incomplete")
+        if not isinstance(client_secret, str) or not client_secret.strip():
+            raise GoogleOIDCConfigurationError("Google OIDC client configuration is incomplete")
+        if not isinstance(redirect_uri, str) or not cls._valid_redirect_uri(redirect_uri):
+            raise GoogleOIDCConfigurationError("Google OIDC redirect URI is invalid")
+        return client_id, client_secret, redirect_uri
 
     def close(self) -> None:
         """Close the internally-created HTTP client, if any."""

@@ -77,6 +77,13 @@ These assignments preserve the placeholders in `AGENTS.md` and `TEAM_ROLES.md`; 
 - **Deliverables:** Authentication boundary for protected analysis/history routes and security configuration documentation.
 - **Acceptance:** Unauthenticated requests receive `401`; cross-user access to a seeded analysis is denied without disclosing its existence; session/CSRF/CORS tests pass; credentials are not exposed to the frontend bundle or logs.
 
+#### Authentication runtime configuration prerequisite
+
+Before implementing Week 6 routes, compose the existing Google OIDC, transaction, session, and CSRF services through the FastAPI application lifespan. Configure `PROOFTEST_FRONTEND_ORIGINS`, `PROOFTEST_PKCE_FERNET_KEYS`, `PROOFTEST_CSRF_CURRENT_KEY_ID`, `PROOFTEST_CSRF_KEYS_JSON`, and `PROOFTEST_CSRF_PREVIOUS_VALID_UNTIL_JSON` from persistent environment-provisioned values. Keep the active CSRF key current and allow previous-key validity for no more than 12 hours. PKCE Fernet keys are ordered current-first with older decryption keys retained until outstanding 10-minute transactions expire. `DATABASE_URL` and `GOOGLE_OIDC_CLIENT_ID`, `GOOGLE_OIDC_CLIENT_SECRET`, and `GOOGLE_OIDC_REDIRECT_URI` are also required to compose the runtime. See `SECURITY_DESIGN.md` and `.env.example` for formats, generation, and rotation.
+
+- **Startup behavior:** Validate configuration and construct one engine/provider/service set per application lifespan; do not connect to PostgreSQL or make Google requests merely to import the module or construct the app. Close the provider and dispose the engine at shutdown. Missing or invalid runtime configuration fails startup with a safe diagnostic.
+- **Acceptance:** Deterministic tests cover valid/invalid key rings and Origins, stable keys across app recreation, secret redaction, app construction without network/database activity, dependency injection, lifespan cleanup, and health/auth-service regressions. This prerequisite does not add authentication routes, cookies, user provisioning, or migrations.
+
 ### Week 7 — Static Python AST analyzer
 
 - **Primary:** Member 3. **Backup:** Member 5.

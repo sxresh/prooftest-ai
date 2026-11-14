@@ -8,7 +8,7 @@ import hmac
 import re
 import secrets
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
@@ -81,7 +81,7 @@ class CSRFKeyRing:
     """Current HMAC key plus previous keys accepted until explicit expiry times."""
 
     current_key_id: str
-    keys: Mapping[str, bytes]
+    keys: Mapping[str, bytes] = field(repr=False)
     previous_valid_until: Mapping[str, datetime]
 
     def __post_init__(self) -> None:

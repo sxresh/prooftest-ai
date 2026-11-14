@@ -932,7 +932,18 @@ def test_google_oidc_settings_load_without_exposing_secret(monkeypatch):
     monkeypatch.setenv("GOOGLE_OIDC_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("GOOGLE_OIDC_CLIENT_SECRET", CLIENT_SECRET)
     monkeypatch.setenv("GOOGLE_OIDC_REDIRECT_URI", REDIRECT_URI)
+    monkeypatch.setenv("PROOFTEST_ENVIRONMENT", "development")
     monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("PROOFTEST_FRONTEND_ORIGINS", "https://app.example.test")
+    monkeypatch.setenv(
+        "PROOFTEST_PKCE_FERNET_KEYS", base64.urlsafe_b64encode(b"f" * 32).decode("ascii")
+    )
+    monkeypatch.setenv("PROOFTEST_CSRF_CURRENT_KEY_ID", "active")
+    monkeypatch.setenv(
+        "PROOFTEST_CSRF_KEYS_JSON",
+        json.dumps({"active": base64.urlsafe_b64encode(b"c" * 32).rstrip(b"=").decode()}),
+    )
+    monkeypatch.setenv("PROOFTEST_CSRF_PREVIOUS_VALID_UNTIL_JSON", "{}")
 
     settings = Settings.from_environment()
 
