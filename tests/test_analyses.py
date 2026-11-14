@@ -15,7 +15,7 @@ from uuid import UUID
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import DateTime, create_engine, func, literal, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
@@ -28,6 +28,7 @@ from backend.persistence.analyses import (
     PROCESSING_LEASE_SECONDS,
     ActiveAnalysisExists,
     AnalysisClaimUnavailable,
+    AnalysisQuotaExceeded,
     AnalysisRepository,
 )
 from backend.persistence.models import AIUsageCall, Analysis, Base, Suggestion, User
@@ -92,6 +93,22 @@ def _valid_result() -> AnalysisResult:
     return AnalysisResult("sample.py", (finding,), RuffStatus.COMPLETED)
 
 
+def _completed_attempt(owner_user_id: UUID, created_at: datetime) -> Analysis:
+    return Analysis(
+        owner_user_id=owner_user_id,
+        status="completed",
+        source_kind="text",
+        source_name="sample.py",
+        include_ai_explanation=False,
+        created_at=created_at,
+        lease_expires_at=None,
+        finished_at=created_at,
+        retention_expires_at=created_at + timedelta(days=30),
+        ruff_status="completed",
+        ai_status="not_requested",
+    )
+
+
 def _post(client: TestClient, payload: object | None = None, **kwargs):
     return client.post(
         "/api/v1/analyses",
@@ -154,7 +171,7 @@ def test_analysis_persists_completed_result_and_findings_atomically(
 def test_syntax_error_is_a_successful_completed_analysis(
     analysis_client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client, _app, _user_id = analysis_client
+    client, app, _user_id = analysis_client
     syntax = Finding(
         "PY-SYNTAX",
         "Invalid Python syntax",
@@ -298,8 +315,10 @@ def test_invalid_unicode_surrogate_returns_safe_422(analysis_client) -> None:
     _assert_error(response, 422, "invalid_input")
 
 
-def test_body_limit_rejects_before_authentication_or_json_parsing(analysis_client) -> None:
-    client, _app, _user_id = analysis_client
+def test_body_limit_rejects_after_authentication_and_counts_oversized_attempt(
+    analysis_client,
+) -> None:
+    client, app, user_id = analysis_client
     client.cookies.clear()
 
     response = client.post(
@@ -308,7 +327,30 @@ def test_body_limit_rejects_before_authentication_or_json_parsing(analysis_clien
         headers={"Content-Type": "application/json"},
     )
 
+    _assert_error(response, 401, "unauthenticated")
+    with app.state.auth_runtime.session_factory() as db:
+        assert db.scalar(select(Analysis.id).where(Analysis.owner_user_id == user_id)) is None
+
+    credentials = app.state.auth_runtime.sessions.create_session(user_id)
+    client.cookies.set(
+        SESSION_COOKIE_NAME,
+        credentials.session_token,
+        domain="app.example.test",
+        path="/",
+    )
+    response = client.post(
+        "/api/v1/analyses",
+        content=b" " * (MAX_REQUEST_BODY_BYTES + 1),
+        headers={"Content-Type": "application/json"},
+    )
     _assert_error(response, 413, "request_too_large")
+    with app.state.auth_runtime.session_factory() as db:
+        attempt = db.scalar(select(Analysis).where(Analysis.owner_user_id == user_id))
+        assert attempt is not None
+        assert attempt.status == "failed"
+        assert attempt.error_code == "request_too_large"
+        assert attempt.source_name is None
+        assert attempt.retention_expires_at - attempt.finished_at == timedelta(hours=24)
 
 
 def test_source_limit_returns_413(analysis_client) -> None:
@@ -337,7 +379,7 @@ def test_existing_active_claim_returns_409(analysis_client) -> None:
     _assert_error(response, 409, "analysis_already_active")
 
 
-def test_analysis_failure_removes_transient_claim(
+def test_analysis_failure_retains_failed_attempt(
     analysis_client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, app, user_id = analysis_client
@@ -350,7 +392,11 @@ def test_analysis_failure_removes_transient_claim(
 
     _assert_error(response, 503, "analysis_unavailable")
     with app.state.auth_runtime.session_factory() as db:
-        assert db.scalar(select(Analysis.id).where(Analysis.owner_user_id == user_id)) is None
+        attempt = db.scalar(select(Analysis).where(Analysis.owner_user_id == user_id))
+        assert attempt is not None
+        assert attempt.status == "failed"
+        assert attempt.error_code == "analysis_unavailable"
+        assert attempt.retention_expires_at - attempt.finished_at == timedelta(hours=24)
 
 
 def test_database_failure_returns_safe_503(
@@ -361,7 +407,7 @@ def test_database_failure_returns_safe_503(
     def fail_claim(*_args, **_kwargs):
         raise SQLAlchemyError("sensitive database detail")
 
-    monkeypatch.setattr(AnalysisRepository, "create_claim", fail_claim)
+    monkeypatch.setattr(AnalysisRepository, "admit_attempt", fail_claim)
     response = _post(client)
 
     _assert_error(response, 503, "analysis_unavailable")
@@ -514,7 +560,7 @@ def test_commit_started_before_deadline_is_awaited_and_returns_201(
         assert db.scalar(select(Analysis.status)) == "completed"
 
 
-def test_claim_commit_crossing_deadline_is_awaited_then_claim_removed(
+def test_claim_commit_crossing_deadline_is_awaited_then_attempt_failed(
     analysis_client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, app, user_id = analysis_client
@@ -550,7 +596,9 @@ def test_claim_commit_crossing_deadline_is_awaited_then_claim_removed(
     assert commit_started.is_set()
     _assert_error(response, 503, "analysis_unavailable")
     with app.state.auth_runtime.session_factory() as db:
-        assert db.scalar(select(Analysis.id).where(Analysis.owner_user_id == user_id)) is None
+        attempt = db.scalar(select(Analysis).where(Analysis.owner_user_id == user_id))
+        assert attempt is not None
+        assert attempt.status == "failed"
 
 
 def test_claim_commit_error_attempts_cleanup_by_preallocated_claim_id(
@@ -584,7 +632,9 @@ def test_claim_commit_error_attempts_cleanup_by_preallocated_claim_id(
 
     _assert_error(response, 503, "analysis_unavailable")
     with app.state.auth_runtime.session_factory() as db:
-        assert db.scalar(select(Analysis.id).where(Analysis.owner_user_id == user_id)) is None
+        attempt = db.scalar(select(Analysis).where(Analysis.owner_user_id == user_id))
+        assert attempt is not None
+        assert attempt.status == "failed"
 
 
 def test_confirmed_commit_failure_returns_safe_503_and_cleans_claim(
@@ -619,7 +669,9 @@ def test_confirmed_commit_failure_returns_safe_503_and_cleans_claim(
     _assert_error(response, 503, "analysis_unavailable")
     assert "sensitive commit failure" not in response.text
     with app.state.auth_runtime.session_factory() as db:
-        assert db.scalar(select(Analysis.id).where(Analysis.owner_user_id == user_id)) is None
+        attempt = db.scalar(select(Analysis).where(Analysis.owner_user_id == user_id))
+        assert attempt is not None
+        assert attempt.status == "failed"
         assert db.scalar(select(FindingRecord.id)) is None
 
 
@@ -631,16 +683,16 @@ def test_async_timeout_during_analysis_cannot_reach_completion(
     release_analyzer = Event()
     cleanup_finished = Event()
     completion_called = Event()
-    original_remove = AnalysisRepository.remove_claim
+    original_finalize = AnalysisRepository.finalize_failed_attempt
 
     def blocked_analyzer(*_args):
         analyzer_started.set()
         assert release_analyzer.wait(timeout=3)
         return _valid_result()
 
-    def observed_remove(self, analysis_id, owner_id):
+    def observed_finalize(self, analysis_id, owner_id, error_code, **kwargs):
         try:
-            return original_remove(self, analysis_id, owner_id)
+            return original_finalize(self, analysis_id, owner_id, error_code, **kwargs)
         finally:
             cleanup_finished.set()
 
@@ -652,7 +704,7 @@ def test_async_timeout_during_analysis_cannot_reach_completion(
 
     monkeypatch.setattr("backend.api.analyses.API_OPERATION_TIMEOUT_SECONDS", 0.15)
     monkeypatch.setattr("backend.api.analyses.analyze_source", blocked_analyzer)
-    monkeypatch.setattr(AnalysisRepository, "remove_claim", observed_remove)
+    monkeypatch.setattr(AnalysisRepository, "finalize_failed_attempt", observed_finalize)
     monkeypatch.setattr(AnalysisRepository, "complete_claim", observed_complete)
 
     response = _post(client)
@@ -662,13 +714,15 @@ def test_async_timeout_during_analysis_cannot_reach_completion(
     assert cleanup_finished.wait(timeout=3)
     assert not completion_called.is_set()
     with app.state.auth_runtime.session_factory() as db:
-        assert db.scalar(select(Analysis.id).where(Analysis.owner_user_id == user_id)) is None
+        attempt = db.scalar(select(Analysis).where(Analysis.owner_user_id == user_id))
+        assert attempt is not None
+        assert attempt.status == "failed"
 
 
 def test_overlapping_same_owner_requests_have_one_active_analysis(
     analysis_client, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client, _app, _user_id = analysis_client
+    client, app, _user_id = analysis_client
     entered_analyzer = Event()
     release_analyzer = Event()
 
@@ -687,6 +741,14 @@ def test_overlapping_same_owner_requests_have_one_active_analysis(
         finally:
             release_analyzer.set()
         assert first.result(timeout=10).status_code == 201
+    with app.state.auth_runtime.session_factory() as db:
+        attempts = db.scalars(select(Analysis).where(Analysis.owner_user_id == _user_id)).all()
+        assert sum(attempt.status == "completed" for attempt in attempts) == 1
+        conflicts = [
+            attempt for attempt in attempts if attempt.error_code == "analysis_already_active"
+        ]
+        assert len(conflicts) == 1
+        assert conflicts[0].status == "failed"
 
 
 def test_response_validation_failure_rolls_back_completion_and_removes_claim(
@@ -712,7 +774,9 @@ def test_response_validation_failure_rolls_back_completion_and_removes_claim(
 
     _assert_error(response, 503, "analysis_unavailable")
     with app.state.auth_runtime.session_factory() as db:
-        assert db.scalar(select(Analysis.id).where(Analysis.owner_user_id == user_id)) is None
+        attempt = db.scalar(select(Analysis).where(Analysis.owner_user_id == user_id))
+        assert attempt is not None
+        assert attempt.status == "failed"
         assert db.scalar(select(FindingRecord.id)) is None
 
 
@@ -731,7 +795,9 @@ def test_completion_database_failure_removes_transient_claim(
     _assert_error(response, 503, "analysis_unavailable")
     assert "sensitive commit detail" not in response.text
     with app.state.auth_runtime.session_factory() as db:
-        assert db.scalar(select(Analysis.id).where(Analysis.owner_user_id == user_id)) is None
+        attempt = db.scalar(select(Analysis).where(Analysis.owner_user_id == user_id))
+        assert attempt is not None
+        assert attempt.status == "failed"
 
 
 def test_history_cursor_pages_are_owner_scoped_and_metadata_only(
@@ -939,3 +1005,105 @@ def test_cors_preflight_allows_delete_only_for_configured_origin(analysis_client
     )
     assert rejected.status_code == 400
     assert "access-control-allow-origin" not in rejected.headers
+
+
+def test_rolling_minute_quota_denies_without_inserting_an_attempt(analysis_client) -> None:
+    _client, app, user_id = analysis_client
+    repository = AnalysisRepository(app.state.auth_runtime.session_factory)
+    now = datetime.now(UTC)
+    with app.state.auth_runtime.session_factory.begin() as db:
+        db.add_all(
+            _completed_attempt(user_id, now - timedelta(seconds=30, microseconds=index))
+            for index in range(5)
+        )
+
+    with pytest.raises(AnalysisQuotaExceeded):
+        repository.admit_attempt(user_id, time.monotonic() + 20)
+
+    with app.state.auth_runtime.session_factory() as db:
+        assert db.scalar(select(func.count(Analysis.id))) == 5
+
+
+def test_daily_quota_uses_utc_calendar_day_and_records_the_sixtieth_attempt(
+    analysis_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _client, app, user_id = analysis_client
+    fixed_now = datetime(2026, 6, 7, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(
+        "backend.persistence.analyses._database_now",
+        lambda _db: literal(fixed_now, type_=DateTime(timezone=True)),
+    )
+    with app.state.auth_runtime.session_factory.begin() as db:
+        db.add_all(
+            _completed_attempt(user_id, fixed_now - timedelta(seconds=90, microseconds=index))
+            for index in range(59)
+        )
+    repository = AnalysisRepository(app.state.auth_runtime.session_factory)
+
+    admission = repository.admit_attempt(user_id, time.monotonic() + 20)
+    assert not admission.active_conflict
+    assert repository.finalize_failed_attempt(admission.analysis_id, user_id, "invalid_input")
+    with pytest.raises(AnalysisQuotaExceeded):
+        repository.admit_attempt(user_id, time.monotonic() + 20)
+
+    with app.state.auth_runtime.session_factory() as db:
+        assert db.scalar(select(func.count(Analysis.id))) == 60
+
+
+def test_quota_is_checked_before_body_parsing_and_rejection_adds_no_attempt(
+    analysis_client,
+) -> None:
+    client, app, user_id = analysis_client
+    repository = AnalysisRepository(app.state.auth_runtime.session_factory)
+    for _ in range(5):
+        admission = repository.admit_attempt(user_id, time.monotonic() + 20)
+        assert repository.finalize_failed_attempt(admission.analysis_id, user_id, "invalid_request")
+
+    response = client.post(
+        "/api/v1/analyses",
+        content=b"not-json",
+        headers={"Content-Type": "application/json"},
+    )
+
+    _assert_error(response, 429, "rate_limit_exceeded")
+    with app.state.auth_runtime.session_factory() as db:
+        assert db.scalar(select(func.count(Analysis.id))) == 5
+
+
+def test_active_conflict_is_a_failed_attempt_not_a_second_processing_claim(
+    analysis_client,
+) -> None:
+    _client, app, user_id = analysis_client
+    repository = AnalysisRepository(app.state.auth_runtime.session_factory)
+    active = repository.create_claim(user_id, False, time.monotonic() + 20)
+
+    conflict = repository.admit_attempt(user_id, time.monotonic() + 20)
+
+    assert conflict.active_conflict
+    with app.state.auth_runtime.session_factory() as db:
+        records = db.scalars(select(Analysis).where(Analysis.owner_user_id == user_id)).all()
+        assert sum(record.status == "processing" for record in records) == 1
+        failed = next(record for record in records if record.id == conflict.analysis_id)
+        assert failed.status == "failed"
+        assert failed.error_code == "analysis_already_active"
+        assert failed.retention_expires_at - failed.finished_at == timedelta(hours=24)
+        assert db.get(Analysis, active.id).status == "processing"
+
+
+def test_stale_processing_attempt_is_retained_as_failed_and_counted(analysis_client) -> None:
+    _client, app, user_id = analysis_client
+    repository = AnalysisRepository(app.state.auth_runtime.session_factory)
+    stale = repository.create_claim(user_id, False, time.monotonic() + 20)
+    with app.state.auth_runtime.session_factory.begin() as db:
+        db.get(Analysis, stale.id).lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+
+    admission = repository.admit_attempt(user_id, time.monotonic() + 20)
+
+    assert not admission.active_conflict
+    with app.state.auth_runtime.session_factory() as db:
+        failed = db.get(Analysis, stale.id)
+        assert failed is not None
+        assert failed.status == "failed"
+        assert failed.error_code == "analysis_abandoned"
+        assert failed.retention_expires_at - failed.finished_at == timedelta(hours=24)
+        assert db.get(Analysis, admission.analysis_id).status == "processing"

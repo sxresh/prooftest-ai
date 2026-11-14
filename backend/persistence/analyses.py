@@ -20,11 +20,14 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from backend.analysis_engine import AnalysisResult
 from backend.persistence.database import session_scope
-from backend.persistence.models import Analysis, Finding, Suggestion
+from backend.persistence.models import Analysis, Finding, Suggestion, User
 
 T = TypeVar("T")
 PROCESSING_LEASE_SECONDS = 20
 COMPLETED_RETENTION_DAYS = 30
+FAILED_ATTEMPT_RETENTION_HOURS = 24
+REQUESTS_PER_ROLLING_MINUTE = 5
+REQUESTS_PER_UTC_DAY = 60
 
 
 class ActiveAnalysisExists(Exception):
@@ -37,6 +40,18 @@ class AnalysisClaimUnavailable(Exception):
 
 class AnalysisOperationExpired(Exception):
     """The API operation deadline elapsed before a persistence commit could begin."""
+
+
+class AnalysisQuotaExceeded(Exception):
+    """The authenticated owner has reached an approved analysis request quota."""
+
+
+@dataclass(frozen=True)
+class AnalysisAdmission:
+    """Result of atomically recording one authenticated request attempt."""
+
+    analysis_id: UUID
+    active_conflict: bool
 
 
 class InvalidAnalysisCursor(ValueError):
@@ -62,6 +77,194 @@ class AnalysisRepository:
 
     def __init__(self, factory: sessionmaker[ORMSession]) -> None:
         self._factory = factory
+
+    def admit_attempt(
+        self,
+        owner_user_id: UUID,
+        operation_deadline: float,
+        *,
+        analysis_id: UUID | None = None,
+        before_commit: Callable[[], None] | None = None,
+        after_commit: Callable[[], None] | None = None,
+    ) -> AnalysisAdmission:
+        """Serialize quota admission, recover stale attempts, and record this request."""
+        attempt_id = analysis_id or uuid4()
+        quota_exceeded = False
+        admission: AnalysisAdmission | None = None
+        with session_scope(
+            self._factory,
+            before_commit=before_commit,
+            after_commit=after_commit,
+        ) as db:
+            owner = db.scalar(select(User.id).where(User.id == owner_user_id).with_for_update())
+            if owner is None:
+                raise RuntimeError("Authenticated owner is unavailable.")
+
+            database_now = db.scalar(select(_database_now(db)))
+            if database_now is None:
+                raise RuntimeError("Database clock is unavailable.")
+            if database_now.tzinfo is None:
+                database_now = database_now.replace(tzinfo=UTC)
+            database_now = database_now.astimezone(UTC)
+
+            # Keep expired processing rows as counted failed attempts instead of deleting them.
+            db.execute(
+                update(Analysis)
+                .where(
+                    Analysis.owner_user_id == owner_user_id,
+                    Analysis.status == "processing",
+                    Analysis.lease_expires_at <= database_now,
+                )
+                .values(
+                    status="failed",
+                    lease_expires_at=None,
+                    finished_at=database_now,
+                    retention_expires_at=database_now
+                    + timedelta(hours=FAILED_ATTEMPT_RETENTION_HOURS),
+                    error_code="analysis_abandoned",
+                )
+            )
+
+            utc_day_start = database_now.replace(hour=0, minute=0, second=0, microsecond=0)
+            rolling_start = database_now - timedelta(seconds=60)
+            rolling_count = db.scalar(
+                select(func.count(Analysis.id)).where(
+                    Analysis.owner_user_id == owner_user_id,
+                    Analysis.created_at >= rolling_start,
+                    Analysis.created_at <= database_now,
+                )
+            )
+            daily_count = db.scalar(
+                select(func.count(Analysis.id)).where(
+                    Analysis.owner_user_id == owner_user_id,
+                    Analysis.created_at >= utc_day_start,
+                    Analysis.created_at <= database_now,
+                )
+            )
+            quota_exceeded = (
+                int(rolling_count or 0) >= REQUESTS_PER_ROLLING_MINUTE
+                or int(daily_count or 0) >= REQUESTS_PER_UTC_DAY
+            )
+
+            if not quota_exceeded:
+                active_id = db.scalar(
+                    select(Analysis.id).where(
+                        Analysis.owner_user_id == owner_user_id,
+                        Analysis.status == "processing",
+                        Analysis.lease_expires_at > database_now,
+                    )
+                )
+                if active_id is not None:
+                    # A conflict is still an admitted request, but must never create a
+                    # second processing row under uq_analyses_one_processing_per_owner.
+                    db.add(
+                        Analysis(
+                            id=attempt_id,
+                            owner_user_id=owner_user_id,
+                            status="failed",
+                            source_kind="text",
+                            source_name=None,
+                            include_ai_explanation=False,
+                            created_at=database_now,
+                            lease_expires_at=None,
+                            finished_at=database_now,
+                            retention_expires_at=database_now
+                            + timedelta(hours=FAILED_ATTEMPT_RETENTION_HOURS),
+                            error_code="analysis_already_active",
+                            ai_status="not_requested",
+                        )
+                    )
+                    admission = AnalysisAdmission(attempt_id, active_conflict=True)
+                else:
+                    db.add(
+                        Analysis(
+                            id=attempt_id,
+                            owner_user_id=owner_user_id,
+                            status="processing",
+                            source_kind="text",
+                            source_name=None,
+                            include_ai_explanation=False,
+                            created_at=database_now,
+                            lease_expires_at=database_now
+                            + timedelta(seconds=PROCESSING_LEASE_SECONDS),
+                            ai_status="not_requested",
+                        )
+                    )
+                    admission = AnalysisAdmission(attempt_id, active_conflict=False)
+                db.flush()
+
+            if time.monotonic() >= operation_deadline:
+                raise AnalysisOperationExpired
+
+        # Commit stale-claim recovery even when this request is over quota, while
+        # inserting no row for the rejected request itself.
+        if quota_exceeded:
+            raise AnalysisQuotaExceeded
+        if admission is None:
+            raise RuntimeError("Analysis admission did not produce a result.")
+        return admission
+
+    def prepare_attempt(
+        self,
+        analysis_id: UUID,
+        owner_user_id: UUID,
+        *,
+        source_name: str,
+        include_ai_explanation: bool,
+    ) -> bool:
+        """Store validated safe metadata on this still-live processing attempt."""
+        with session_scope(self._factory) as db:
+            result = db.execute(
+                update(Analysis)
+                .where(
+                    Analysis.id == analysis_id,
+                    Analysis.owner_user_id == owner_user_id,
+                    Analysis.status == "processing",
+                    Analysis.lease_expires_at > _database_now(db),
+                )
+                .values(
+                    source_name=source_name,
+                    include_ai_explanation=include_ai_explanation,
+                    ai_status="unavailable" if include_ai_explanation else "not_requested",
+                    ai_code="ai_not_enabled" if include_ai_explanation else None,
+                )
+            )
+            return result.rowcount == 1
+
+    def finalize_failed_attempt(
+        self,
+        analysis_id: UUID,
+        owner_user_id: UUID,
+        error_code: str,
+        *,
+        source_name: str | None = None,
+    ) -> bool:
+        """Retain safe failure metadata for 24 hours without storing request source."""
+        with session_scope(self._factory) as db:
+            database_now = db.scalar(select(_database_now(db)))
+            if database_now is None:
+                raise RuntimeError("Database clock is unavailable.")
+            if database_now.tzinfo is None:
+                database_now = database_now.replace(tzinfo=UTC)
+            database_now = database_now.astimezone(UTC)
+            result = db.execute(
+                update(Analysis)
+                .where(
+                    Analysis.id == analysis_id,
+                    Analysis.owner_user_id == owner_user_id,
+                    Analysis.status == "processing",
+                )
+                .values(
+                    status="failed",
+                    source_name=source_name,
+                    lease_expires_at=None,
+                    finished_at=database_now,
+                    retention_expires_at=database_now
+                    + timedelta(hours=FAILED_ATTEMPT_RETENTION_HOURS),
+                    error_code=error_code,
+                )
+            )
+            return result.rowcount == 1
 
     def create_claim(
         self,

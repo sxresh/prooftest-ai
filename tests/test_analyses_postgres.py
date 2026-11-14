@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from threading import Event
+from threading import Barrier, Event
 from uuid import uuid4
 
 import pytest
@@ -22,6 +22,7 @@ from backend.analysis_engine import Finding as EngineFinding
 from backend.core.config import get_settings
 from backend.persistence.analyses import (
     AnalysisClaimUnavailable,
+    AnalysisQuotaExceeded,
     AnalysisRepository,
 )
 from backend.persistence.database import session_scope
@@ -259,3 +260,36 @@ def test_postgres_history_owner_scope_and_delete_cascades(postgres_analysis_cont
         assert db.scalar(select(Suggestion.id).where(Suggestion.analysis_id == claim.id)) is None
         usage = db.scalar(select(AIUsageCall).where(AIUsageCall.analysis_id.is_(None)))
         assert usage is not None
+
+
+def test_postgres_concurrent_admission_cannot_bypass_rolling_quota(
+    postgres_analysis_context,
+) -> None:
+    _engine, factory, user_id = postgres_analysis_context
+    repository = AnalysisRepository(factory)
+    for _ in range(4):
+        attempt = repository.admit_attempt(user_id, time.monotonic() + 20)
+        assert repository.finalize_failed_attempt(attempt.analysis_id, user_id, "invalid_input")
+
+    start = Barrier(2)
+
+    def admit():
+        start.wait(timeout=5)
+        try:
+            return repository.admit_attempt(user_id, time.monotonic() + 20)
+        except AnalysisQuotaExceeded:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(lambda _index: admit(), range(2)))
+
+    accepted = [outcome for outcome in outcomes if outcome is not None]
+    rejected = [outcome for outcome in outcomes if outcome is None]
+    assert len(accepted) == 1
+    assert len(rejected) == 1
+    assert not accepted[0].active_conflict
+    assert repository.finalize_failed_attempt(accepted[0].analysis_id, user_id, "invalid_input")
+    with factory() as db:
+        assert (
+            db.scalar(select(func.count(Analysis.id)).where(Analysis.owner_user_id == user_id)) == 5
+        )

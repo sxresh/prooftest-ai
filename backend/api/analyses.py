@@ -43,6 +43,7 @@ from backend.persistence.analyses import (
     ActiveAnalysisExists,
     AnalysisClaimUnavailable,
     AnalysisOperationExpired,
+    AnalysisQuotaExceeded,
     AnalysisRepository,
     InvalidAnalysisCursor,
 )
@@ -52,6 +53,10 @@ ANALYSIS_PATH = "/api/v1/analyses"
 MAX_REQUEST_BODY_BYTES = 320 * 1024
 API_OPERATION_TIMEOUT_SECONDS = 20.0
 router = APIRouter(prefix="/api/v1/analyses", tags=["analyses"])
+
+
+class RequestBodyTooLarge(Exception):
+    """The bounded ASGI request reader observed bytes beyond the approved cap."""
 
 
 class AnalysisFinalizationGate:
@@ -100,7 +105,7 @@ def _error_response(status_code: int, code: str, message: str) -> JSONResponse:
 
 
 class AnalysisBodyLimitMiddleware:
-    """Bound and replay analysis request bodies before any JSON parsing occurs."""
+    """Bound request bytes as the route reads them and enforce the operation deadline."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -133,54 +138,32 @@ class AnalysisBodyLimitMiddleware:
 
         headers = {key.lower(): value for key, value in scope.get("headers", [])}
         content_length = headers.get(b"content-length")
+        declared_too_large = False
         if content_length is not None:
             try:
-                if int(content_length) > MAX_REQUEST_BODY_BYTES:
-                    await self._too_large(scope, receive, tracked_send)
-                    return
+                declared_too_large = int(content_length) > MAX_REQUEST_BODY_BYTES
             except ValueError:
                 # Do not trust malformed length metadata; enforce the streamed byte cap.
                 pass
-
-        chunks: list[bytes] = []
         total = 0
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                await self._unavailable(scope, receive, send)
-                return
-            try:
-                message = await asyncio.wait_for(receive(), timeout=remaining)
-            except TimeoutError:
-                await self._unavailable(scope, receive, send)
-                return
-            if message["type"] == "http.disconnect":
-                return
-            chunk = message.get("body", b"")
-            total += len(chunk)
-            if total > MAX_REQUEST_BODY_BYTES:
-                await self._too_large(scope, receive, tracked_send)
-                return
-            chunks.append(chunk)
-            if not message.get("more_body", False):
-                break
 
-        body = b"".join(chunks)
-        replayed = False
-
-        async def replay_receive() -> Message:
-            nonlocal replayed
-            if not replayed:
-                replayed = True
-                return {"type": "http.request", "body": body, "more_body": False}
-            return await receive()
+        async def limited_receive() -> Message:
+            nonlocal total
+            if declared_too_large:
+                raise RequestBodyTooLarge
+            message = await receive()
+            if message["type"] == "http.request":
+                total += len(message.get("body", b""))
+                if total > MAX_REQUEST_BODY_BYTES:
+                    raise RequestBodyTooLarge
+            return message
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             await self._unavailable(scope, receive, send)
             return
         app_task = asyncio.get_running_loop().create_task(
-            self.app(scope, replay_receive, tracked_send)
+            self.app(scope, limited_receive, tracked_send)
         )
         done, _pending = await asyncio.wait({app_task}, timeout=remaining)
         if app_task not in done:
@@ -196,12 +179,6 @@ class AnalysisBodyLimitMiddleware:
                 await self._unavailable(scope, receive, send)
             return
         await app_task
-
-    async def _too_large(self, scope: Scope, receive: Receive, send: Send) -> None:
-        response = _error_response(
-            413, "request_too_large", "The request exceeds the allowed size."
-        )
-        await response(scope, receive, send)
 
     async def _unavailable(self, scope: Scope, receive: Receive, send: Send) -> None:
         response = _error_response(
@@ -223,35 +200,79 @@ async def create_analysis(
     request: Request,
     principal: AuthenticatedPrincipal = Depends(get_authenticated_principal),
 ) -> AnalysisResponse | JSONResponse:
-    """Validate, analyze, and atomically persist one owner's static-analysis result."""
+    """Admit and count the request before reading or validating its body."""
     deadline = getattr(
         request.state,
         "analysis_deadline",
         time.monotonic() + API_OPERATION_TIMEOUT_SECONDS,
     )
-    claim: Analysis | None = None
-    claim_id: UUID | None = None
     repository = AnalysisRepository(request.app.state.auth_runtime.session_factory)
+    attempt_id = uuid4()
+    admission_started = False
+    attempt_confirmed = False
+    attempt_finalized = False
+    analysis_completed = False
+    source_name: str | None = None
+    failure_code = "analysis_unavailable"
     finalization_gate: AnalysisFinalizationGate = getattr(
         request.state,
         "analysis_finalization_gate",
         AnalysisFinalizationGate(deadline),
     )
 
+    async def failed_response(status_code: int, code: str, message: str) -> JSONResponse:
+        nonlocal attempt_finalized, failure_code
+        failure_code = code
+        if attempt_confirmed and not attempt_finalized:
+            try:
+                await asyncio.to_thread(
+                    repository.finalize_failed_attempt,
+                    attempt_id,
+                    principal.user_id,
+                    code,
+                    source_name=source_name,
+                )
+                attempt_finalized = True
+            except Exception:
+                return _error_response(
+                    503, "analysis_unavailable", "Analysis is temporarily unavailable."
+                )
+        return _error_response(status_code, code, message)
+
     try:
-        if time.monotonic() >= deadline:
+        admission_started = True
+        admission = await asyncio.to_thread(
+            repository.admit_attempt,
+            principal.user_id,
+            deadline,
+            analysis_id=attempt_id,
+            before_commit=finalization_gate.begin_claim_commit,
+            after_commit=finalization_gate.end_claim_commit,
+        )
+        attempt_confirmed = True
+        if admission.active_conflict:
+            attempt_finalized = True
             return _error_response(
+                409, "analysis_already_active", "An analysis is already in progress."
+            )
+
+        if time.monotonic() >= deadline:
+            return await failed_response(
                 503, "analysis_unavailable", "Analysis is temporarily unavailable."
             )
         if (
             request.headers.get("content-type", "").split(";", 1)[0].strip().casefold()
             != "application/json"
         ):
-            return _error_response(422, "invalid_input", "The request is invalid.")
+            return await failed_response(422, "invalid_input", "The request is invalid.")
         try:
             payload: Any = json.loads(await request.body())
+        except RequestBodyTooLarge:
+            return await failed_response(
+                413, "request_too_large", "The request exceeds the allowed size."
+            )
         except (json.JSONDecodeError, UnicodeDecodeError):
-            return _error_response(400, "invalid_request", "The request is invalid.")
+            return await failed_response(400, "invalid_request", "The request is invalid.")
         source_payload = payload.get("source") if isinstance(payload, dict) else None
         raw_source = source_payload.get("source_text") if isinstance(source_payload, dict) else None
         if isinstance(raw_source, str):
@@ -260,33 +281,29 @@ async def create_analysis(
             except UnicodeEncodeError:
                 source_size = 0
             if source_size > MAX_SOURCE_BYTES or len(raw_source.splitlines()) > MAX_SOURCE_LINES:
-                return _error_response(
+                return await failed_response(
                     413, "request_too_large", "The request exceeds the allowed size."
                 )
         try:
             analysis_request = AnalysisRequest.model_validate(payload)
         except ValidationError:
-            return _error_response(422, "invalid_input", "The request is invalid.")
+            return await failed_response(422, "invalid_input", "The request is invalid.")
 
         if time.monotonic() >= deadline:
-            return _error_response(
+            return await failed_response(
                 503, "analysis_unavailable", "Analysis is temporarily unavailable."
             )
-        claim_id = uuid4()
-        claim = await asyncio.to_thread(
-            repository.create_claim,
+        source_name = analysis_request.source.filename
+        if not await asyncio.to_thread(
+            repository.prepare_attempt,
+            attempt_id,
             principal.user_id,
-            analysis_request.include_ai_explanation,
-            deadline,
-            analysis_id=claim_id,
-            before_commit=finalization_gate.begin_claim_commit,
-            after_commit=finalization_gate.end_claim_commit,
-        )
+            source_name=source_name,
+            include_ai_explanation=analysis_request.include_ai_explanation,
+        ):
+            raise AnalysisClaimUnavailable
         if time.monotonic() >= deadline:
-            await asyncio.to_thread(repository.remove_claim, claim.id, principal.user_id)
-            claim = None
-            claim_id = None
-            return _error_response(
+            return await failed_response(
                 503, "analysis_unavailable", "Analysis is temporarily unavailable."
             )
 
@@ -296,18 +313,11 @@ async def create_analysis(
             analysis_request.source.filename,
         )
         if time.monotonic() >= deadline:
-            await asyncio.to_thread(repository.remove_claim, claim.id, principal.user_id)
-            claim = None
-            claim_id = None
-            return _error_response(
+            return await failed_response(
                 503, "analysis_unavailable", "Analysis is temporarily unavailable."
             )
-
         if not finalization_gate.enter_finalization():
-            await asyncio.to_thread(repository.remove_claim, claim.id, principal.user_id)
-            claim = None
-            claim_id = None
-            return _error_response(
+            return await failed_response(
                 503, "analysis_unavailable", "Analysis is temporarily unavailable."
             )
 
@@ -351,21 +361,28 @@ async def create_analysis(
 
         response = await asyncio.to_thread(
             repository.complete_claim,
-            analysis_id=claim.id,
+            analysis_id=attempt_id,
             owner_user_id=principal.user_id,
             source_name=analysis_request.source.filename,
             result=result,
             response_builder=build_response,
         )
-        claim = None
-        claim_id = None
+        analysis_completed = True
+        attempt_finalized = True
         return response
-    except ActiveAnalysisExists:
+    except AnalysisQuotaExceeded:
+        # A quota rejection commits stale-claim recovery only and creates no row for
+        # this rejected request.
+        attempt_id = None
         return _error_response(
+            429, "rate_limit_exceeded", "The analysis request limit has been reached."
+        )
+    except ActiveAnalysisExists:
+        return await failed_response(
             409, "analysis_already_active", "An analysis is already in progress."
         )
     except AnalysisInputError:
-        return _error_response(422, "invalid_input", "The request is invalid.")
+        return await failed_response(422, "invalid_input", "The request is invalid.")
     # A lost connection during COMMIT can leave its outcome unknown to this process.
     # The response stays generic; callers may need to retry/reconcile if the DB committed.
     except (
@@ -374,19 +391,25 @@ async def create_analysis(
         AnalysisOperationExpired,
         SQLAlchemyError,
     ):
-        return _error_response(503, "analysis_unavailable", "Analysis is temporarily unavailable.")
+        return await failed_response(
+            503, "analysis_unavailable", "Analysis is temporarily unavailable."
+        )
     except Exception:
-        return _error_response(503, "analysis_unavailable", "Analysis is temporarily unavailable.")
+        return await failed_response(
+            503, "analysis_unavailable", "Analysis is temporarily unavailable."
+        )
     finally:
-        if claim is not None or claim_id is not None:
+        if admission_started and not analysis_completed and not attempt_finalized and attempt_id:
             try:
                 await asyncio.to_thread(
-                    repository.remove_claim,
-                    claim.id if claim is not None else claim_id,
+                    repository.finalize_failed_attempt,
+                    attempt_id,
                     principal.user_id,
+                    failure_code,
+                    source_name=source_name,
                 )
-            except SQLAlchemyError:
-                # The lease remains as the bounded recovery path if storage is unavailable.
+            except Exception:
+                # The 20-second lease remains the bounded recovery path if storage fails.
                 pass
 
 

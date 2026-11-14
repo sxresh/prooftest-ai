@@ -119,13 +119,13 @@ Before implementing Week 6 routes, compose the existing Google OIDC, transaction
 - **Deliverables:** History API and retention/deletion behavior.
 - **Acceptance:** A user can list/retrieve/delete only their own records; delete removes findings and suggestions; records past the approved 30-day retention are not returned; list results obey documented page limits.
 
-### Week 11 — Provisional limits and safe API failure behavior
+### Week 11 — Provisional limits and safe API failure behavior (Milestone 9 implementation)
 
 - **Primary:** Member 2. **Backup:** Member 6.
-- **Tasks:** Enforce the approved provisional body/source/line limits, per-user request rate, concurrency, result count/size, request deadline, and safe error mapping. Keep static analysis available when AI is disabled or quota-exhausted. Sanitize logs and user-controlled error text.
+- **Tasks:** Enforce the approved body/source/line limits, per-user request rate, concurrency, result count/size, request deadline, and safe error mapping. Keep static analysis available when AI is disabled or quota-exhausted. Sanitize logs and user-controlled error text. Per-user request quotas and failed-attempt accounting are implemented in Milestone 9; AI quotas remain Part 3 work.
 - **Dependencies:** Week 2 error contract; Week 9 API; Week 10 identity and persistence.
 - **Deliverables:** Limits enforcement, operational configuration names, and boundary tests.
-- **Acceptance:** Requests beyond the 320 KiB body, 256 KiB source, 10,000-line, 100-finding, or 256 KiB result limits are safely rejected/truncated according to the contract; rate and concurrency limits return `429`; no raw source/secret appears in captured logs.
+- **Acceptance:** Requests beyond the 320 KiB body, 256 KiB source, 10,000-line, 100-finding, or 256 KiB result limits are safely rejected/truncated according to the contract; rolling-minute or UTC-daily quota violations return `429 rate_limit_exceeded`; a request made while the user's analysis is already processing returns `409 analysis_already_active`; no raw source/secret appears in captured logs.
 
 ### Week 12 — Backend vertical-slice checkpoint
 
