@@ -10,7 +10,7 @@
 - Analysis is synchronous. The aggregate AST-plus-Ruff wall-clock deadline is five seconds. The full API operation has a separate twenty-second deadline. The analysis engine currently has separate AST and Ruff timeout settings; integration must enforce the aggregate requirement.
 - Static findings are deterministic and retain rule/origin provenance. AI suggestions are separate, advisory output. AI assistance is opt-in, defaults to `false`, and static analysis remains available without Gemini.
 - Never return or persist submitted source, credentials, stack traces, raw provider responses, or internal exception details. Do not execute submitted code.
-- **Approved quotas:** 5 requests per user in any rolling 60-second window and 60 per user per UTC calendar day. Every authenticated `POST /api/v1/analyses` attempt is evaluated before body validation, including malformed JSON and oversized bodies. If under quota, record it exactly once before parsing/validating the body; malformed, oversized, unsupported, timed-out, and other failed attempts count. If over quota, return `429` and do not insert another counted attempt. Failed-attempt metadata is retained for 24 hours; completed results are retained for 30 days. AI quotas are 20 assisted analyses per user per day and 100 calls application-wide per day; the provisional monthly spend ceiling is $10. Runtime enforcement is not implemented.
+- **Approved quotas and temporary enforcement gap:** The approved final limits are 5 requests per user in any rolling 60-second window and 60 per user per UTC calendar day. Every authenticated analysis POST must be evaluated before body validation; an admitted request is counted exactly once, including malformed, oversized, unsupported, timed-out, and failed requests. Over-quota requests return `429` without another counted attempt. Failed-attempt metadata is retained for 24 hours; completed results are retained for 30 days. Milestone 6 adds the 320 KiB HTTP request-body cap and source validation, but defers request-rate quotas, concurrency enforcement, and attempt accounting to Week 11. This is a temporary implementation gap, not a change to the approved final semantics; the endpoint does not meet the complete quota/accounting requirement until Week 11. AI quotas (20 assisted analyses per user per day and 100 calls application-wide per day) and the provisional $10 monthly spend ceiling remain future AI-release controls, not Milestone 6 work. Do not change these approved ceilings.
 - At most one analysis may be active per user. The HTTP response for a concurrent request while another analysis is active is not specified by the approved decisions.
 
 ## Endpoints
@@ -25,9 +25,16 @@
 
 Do not add project, code-execution, GitHub write-back, Gemini, or background-job endpoints in this milestone. Failed-attempt rows are internal quota/accounting metadata and are not successful history entries.
 
-## Proposed create-analysis request
+## Milestone 6 create-analysis request schema
 
-The input fields below follow the approved single-file text-source scope and AI opt-in default. Validation details for the envelope remain subject to the unresolved HTTP error mapping.
+Milestone 6 uses the existing strict Pydantic `AnalysisRequest` and `AnalysisSourceRequest` models in `backend/api/schemas.py` as the starting request contract. Strict validation rejects extra fields and implicit type coercion. The approved input is one text `.py` file. The body is capped at 320 KiB before JSON parsing; the source is limited to 256 KiB UTF-8 and 10,000 lines. `filename` must be a safe relative `.py` path of 1–512 characters. The request fields are:
+
+- `source.kind`: exactly `"text"`.
+- `source.filename`: safe relative `.py` path, 1–512 characters.
+- `source.source_text`: valid Unicode text, at most 256 KiB when UTF-8 encoded and at most 10,000 lines.
+- `include_ai_explanation`: strict boolean, default `false`.
+
+The body cap is a request-boundary limit; Pydantic source validation alone does not limit the complete HTTP body before it is parsed. Exact error codes for malformed JSON and invalid request envelopes remain subject to the error mapping below.
 
 ```json
 {
@@ -40,11 +47,15 @@ The input fields below follow the approved single-file text-source scope and AI 
 }
 ```
 
-**Proposed request handling:** authenticate and evaluate quota before reading/parsing/validating the body. Record an under-quota attempt once before body validation, including malformed JSON and oversized bodies. This requires the request boundary to enforce authentication and quota before framework body parsing; do not rely on a route-level Pydantic validation hook that runs after parsing. Over-quota requests receive `429` without another attempt row. Failed-attempt rows retain only approved safe metadata for 24 hours and never `source_text`. Source syntax errors are valid text input to the static analyzer, not malformed request envelopes.
+**Approved final request handling:** authenticate and evaluate quota before reading/parsing/validating the body. Record an admitted attempt once before body validation, including malformed JSON and oversized bodies. Over-quota requests receive `429` without another attempt row. Failed-attempt rows retain only approved safe metadata for 24 hours and never `source_text`. Source syntax errors are valid text input to the static analyzer, not malformed request envelopes. **Milestone 6 temporary gap:** request-body cap and source validation are in scope, but attempt accounting and quota checks are deferred to Week 11; no quota behavior is implied for the interim implementation.
 
-## Proposed successful response
+## Milestone 6 successful response schema
 
-**Proposed response fields; successful POST status `201 Created` is approved.** The response preserves the engine mapping and approved deterministic/AI separation. `request_id` is a per-HTTP-request correlation identifier used in errors/log correlation; it is not an `analysis_id` and is not the persisted analysis primary key. Successful analysis responses use `analysis_id`; the proposed `an_`/`fd_` UUIDv4 prefixes remain recommendations. Never include submitted source text, credentials, raw provider responses, or internal exceptions in any response.
+Milestone 6 uses the existing strict Pydantic `AnalysisResponse` as the starting success schema. A successful synchronous request returns `201 Created` with a completed analysis. The model requires: nonempty string `request_id` and `analysis_id`; `status="completed"`; UTC-aware `created_at` and `completed_at`; `filename` (1–512 characters); `ruff_status` from the documented status enum; nullable `ruff_message` (maximum 500 characters); `findings_truncated`; at most 100 `findings`; at most 10 `suggestions`; and `ai_assistance` with status `not_requested`, `completed`, or `unavailable` and nullable `code` (maximum 80 characters). The serialized response is at most 256 KiB.
+
+Each finding has `finding_id`, `category="static_analysis"`, `rule_id` (1–32 characters), `origin` (`python_ast`, `ruff`, or `analysis_engine`), `title` (1–120 characters), `message` (1–500 characters), severity (`info`, `warning`, or `error`), `file_path` (1–512 characters), positive `line_start`, equal `line_end`, positive `column_start`, and nonempty `source_location`. Each suggestion has nonempty `suggestion_id`, `text` (1–2,000 characters), `advisory=true`, and `model_identifier` (1–120 characters). Suggestions remain separate from deterministic findings; their approved shape and `sg_` prefix are recorded below. The existing schema checks nonempty IDs but does not enforce `an_`, `fd_`, or `sg_` prefixes. The `an_` and `fd_` UUID prefixes remain recommendations; implementation must follow the separately approved `sg_` suggestion prefix.
+
+`request_id` identifies the HTTP request; it is not an `analysis_id`. Never include submitted source text, credentials, raw provider responses, or internal exceptions in a response.
 
 ```json
 {
@@ -81,7 +92,7 @@ The input fields below follow the approved single-file text-source scope and AI 
 }
 ```
 
-Mapping: engine `source_name` supplies the filename/path; each finding maps its `rule_id`, `origin`, `title`, `description` to `message`, `severity`, line, column, and source location. The engine supplies one line per finding, so the proposed `line_start` and `line_end` are equal. Include `findings_truncated` so the response reports the engine's finding ceiling. Do not combine AI output with deterministic findings.
+Mapping: engine `source_name` supplies the filename/path; each finding maps its `rule_id`, `origin`, `title`, `description` to `message`, `severity`, line, column, and source location. The engine supplies one line per finding, so `line_start` and `line_end` are equal. Include `findings_truncated` so the response reports the engine's finding ceiling. Do not combine AI output with deterministic findings.
 
 **Team-approved suggestion structure:** As part of the finalized API contract approved by all six team members, suggestions are advisory AI output, separate from deterministic static-analysis findings, and carry AI model provenance. The public fields are `suggestion_id`, `text`, `advisory`, and `model_identifier`; `advisory` must always be `true`. Suggestion IDs use the approved `sg_` prefix. This approval is recorded in `MVP_DECISIONS.md`; no individual names or dates are recorded.
 
@@ -94,7 +105,7 @@ Mapping: engine `source_name` supplies the filename/path; each finding maps its 
 }
 ```
 
-**Proposed externally visible AI states:** `not_requested`, `completed`, and `unavailable`. Database state `pending` is internal and must not be returned by a completed synchronous API response. When AI was requested but is not configured, rate-limited, or fails, recommend preserving the successful static result and returning `status: "unavailable"`; `code: "not_configured"` is one proposed stable code, and the final unavailable-code set requires approval. Do not make a provider call when Gemini is not configured. The approved one-call-per-analysis policy means an uncertain provider outcome retains its reservation as `unknown` and is not retried for that analysis.
+**Milestone 6 AI behavior:** the externally visible AI states are `not_requested`, `completed`, and `unavailable`; database state `pending` is internal. If `include_ai_explanation=false`, return `status="not_requested"` and `code=null`. If it is `true`, Milestone 6 still performs static analysis normally, makes no AI provider call, returns no suggestions, and sets `status="unavailable"` with fixed reason code `ai_not_enabled` (AI assistance is not enabled in this release). This does not imply AI analysis occurred. Later provider failure, quota, and reservation reason codes remain subject to the Part 3 contract and must not be conflated with `ai_not_enabled`.
 
 The response is a strict allowlist of documented fields. It must never serialize source text, credentials, authorization data, raw provider responses, stack traces, worker details, or internal exceptions. `ruff_message` and finding/suggestion text must be bounded and sanitized.
 
@@ -104,7 +115,7 @@ The response is a strict allowlist of documented fields. It must never serialize
 
 The approved request quotas are 5 per user in a rolling 60-second window and 60 per user per UTC calendar day.
 
-The following status mapping is a **proposal requiring team approval**, except successful synchronous POST `201 Created` and quota-exceeded `429`, which are approved. **Syntax-error behavior remains proposed:** recommend `201 Created` with a completed analysis containing `PY-SYNTAX` and Ruff skipped. A failed admitted attempt should return a safe error body containing `request_id`; it should not expose its internal persisted attempt ID as `analysis_id`. A `request_id` identifies this HTTP request; an `analysis_id` identifies a successfully created/retrievable analysis. They are distinct values and purposes. The approved error object has exactly `code`, `message`, and `request_id`; do not include `details` or additional fields. Error messages must be fixed, safe, and server-generated, never copied from submitted data, credentials, exceptions, or provider responses.
+The status mapping below remains a proposal where not otherwise finalized. Successful synchronous POST `201 Created` and quota-exceeded `429` are approved. **Syntax errors are finalized for this contract:** valid text with Python syntax errors returns `201 Created` and persists a completed analysis containing a `PY-SYNTAX` finding; Ruff is skipped and the syntax error is not an infrastructure failure. A failed admitted attempt should return a safe error body containing `request_id`; it must not expose its internal persisted attempt ID as `analysis_id`. A `request_id` identifies this HTTP request; an `analysis_id` identifies a successfully created/retrievable analysis. They are distinct values and purposes. The approved error object has exactly `code`, `message`, and `request_id`; do not include `details` or additional fields. Error messages must be fixed, safe, and server-generated, never copied from submitted data, credentials, exceptions, or provider responses.
 
 ```json
 {
@@ -119,17 +130,18 @@ The following status mapping is a **proposal requiring team approval**, except s
 | Scenario | Recommended response (proposed unless marked approved) |
 | --- | --- |
 | Malformed JSON / invalid JSON syntax | `400 invalid_request`; the admitted attempt was already counted and is persisted as failed |
-| HTTP body above 320 KiB, source above 256 KiB, or more than 10,000 lines | `413 request_too_large`; admitted attempt is counted and failed metadata retained |
+| HTTP body above 320 KiB, source above 256 KiB, or more than 10,000 lines | The caps are approved; `413` is the approved general oversized-input status. Exact error code/body mapping remains proposed. Week 11 will add attempt accounting; until then this is part of the documented temporary gap |
 | Invalid request envelope, unsupported source kind/extension, or unsafe filename | `422 invalid_input`; admitted attempt is counted and failed metadata retained |
 | Request quota already exceeded | `429 rate_limit_exceeded` (**approved status**); no additional counted attempt row |
 | Another analysis is active for this user | `409 analysis_already_active`; count this under-quota request as an attempt and persist safe failure metadata |
-| Valid Python text with syntax errors | **Proposed:** `201 Created` completed analysis containing `PY-SYNTAX`; Ruff skipped. The general successful POST status is approved; syntax-error treatment still requires team approval |
+| Valid Python text with syntax errors | `201 Created`; persist a completed analysis containing `PY-SYNTAX`; skip Ruff. This is a completed static-analysis result, not an infrastructure failure |
 | AST worker timeout within static-analysis stage | `503 analysis_timeout`; persist safe failed-attempt metadata; never exceed the aggregate five-second analysis budget |
 | Unexpected worker failure | `500 analysis_failed`; persist safe failed-attempt metadata; generic message only |
 | Overall API operation reaches its separate 20-second deadline | `504 request_timeout`; persist safe failed-attempt metadata where the process can finalize it; no background continuation |
 | Authentication failure | Recommend `401 unauthenticated`; no attempt is counted before authentication succeeds. Authentication protocol remains unresolved |
 | Missing or another user's analysis | Recommend non-disclosing `404 not_found`; ownership-filtered query required |
-| Gemini requested but unavailable/quota-limited/provider-failed | `201` static analysis result with `ai_assistance.status: "unavailable"`; no source or provider internals in error fields |
+| AI requested in Milestone 6, where AI is not enabled in this release | `201` static analysis result with no suggestions and `ai_assistance.status: "unavailable", code: "ai_not_enabled"`; no AI provider call |
+| Gemini later unavailable/quota-limited/provider-failed | `201` static analysis result with `ai_assistance.status: "unavailable"`; exact reason codes remain for the Part 3 contract |
 
 Proposed examples for a persisted failed attempt and a quota rejection:
 
@@ -155,7 +167,7 @@ Proposed examples for a persisted failed attempt and a quota rejection:
 
 These bodies intentionally omit `analysis_id`: failed-attempt row IDs are internal persistence identifiers, whereas `request_id` correlates the HTTP response. The error object has no `details` field, preventing arbitrary user-controlled or internal text from passing through this channel.
 
-Never expose source, credentials, stack traces, worker details, or raw provider errors. Successful synchronous POST `201 Created` and quota-exceeded `429` are approved. The syntax-error behavior and other listed status mappings/error codes remain recommendations requiring team review.
+Never expose source, credentials, stack traces, worker details, or raw provider errors. Successful synchronous POST `201 Created`, quota-exceeded `429`, and the `201` syntax-error result are approved. Other listed status mappings/error codes remain recommendations requiring team review unless otherwise finalized above. Request quotas and attempt accounting remain required approved behavior but are deferred to Week 11 during Milestone 6.
 
 ## History, ownership, and deletion
 

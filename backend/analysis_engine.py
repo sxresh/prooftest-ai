@@ -21,7 +21,10 @@ DEFAULT_MAX_SOURCE_LINES = 10_000
 DEFAULT_MAX_FINDINGS = 100
 DEFAULT_RUFF_TIMEOUT_SECONDS = 5.0
 DEFAULT_AST_TIMEOUT_SECONDS = 5.0
+DEFAULT_ANALYSIS_TIMEOUT_SECONDS = 5.0
 DEFAULT_MAX_RUFF_OUTPUT_BYTES = 1024 * 1024
+_monotonic = time.monotonic
+_sleep = time.sleep
 
 
 class AnalysisInputError(ValueError):
@@ -63,6 +66,7 @@ class AnalysisConfig:
     ast_timeout_seconds: float = DEFAULT_AST_TIMEOUT_SECONDS
     max_ruff_output_bytes: int = DEFAULT_MAX_RUFF_OUTPUT_BYTES
     ruff_executable: str = "ruff"
+    analysis_timeout_seconds: float = DEFAULT_ANALYSIS_TIMEOUT_SECONDS
 
     def __post_init__(self) -> None:
         if self.max_source_bytes < 1:
@@ -75,6 +79,8 @@ class AnalysisConfig:
             raise ValueError("ruff_timeout_seconds must be a finite positive number")
         if not math.isfinite(self.ast_timeout_seconds) or self.ast_timeout_seconds <= 0:
             raise ValueError("ast_timeout_seconds must be a finite positive number")
+        if not math.isfinite(self.analysis_timeout_seconds) or self.analysis_timeout_seconds <= 0:
+            raise ValueError("analysis_timeout_seconds must be a finite positive number")
         if self.max_ruff_output_bytes < 1:
             raise ValueError("max_ruff_output_bytes must be positive")
         if not self.ruff_executable.strip():
@@ -172,7 +178,14 @@ def _ast_worker(source: str, source_name: str, max_findings: int, sender: Any) -
             pass
 
 
-def _parse_in_worker(source: str, source_name: str, config: AnalysisConfig) -> _AstResult:
+def _parse_in_worker(
+    source: str,
+    source_name: str,
+    config: AnalysisConfig,
+    *,
+    deadline: float,
+) -> _AstResult:
+    ast_deadline = min(deadline, _monotonic() + config.ast_timeout_seconds)
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(
@@ -180,12 +193,15 @@ def _parse_in_worker(source: str, source_name: str, config: AnalysisConfig) -> _
         args=(source, source_name, config.max_findings, sender),
         daemon=True,
     )
-    deadline = time.monotonic() + config.ast_timeout_seconds
     try:
+        remaining = ast_deadline - _monotonic()
+        if remaining <= 0:
+            raise AnalysisWorkerError("ast_timeout", "AST analysis exceeded its time limit.")
         process.start()
         sender.close()
         worker_pid = process.pid
-        if not receiver.poll(max(0.0, deadline - time.monotonic())):
+        remaining = ast_deadline - _monotonic()
+        if remaining <= 0 or not receiver.poll(remaining):
             raise AnalysisWorkerError(
                 "ast_timeout", "AST analysis exceeded its time limit.", worker_pid
             )
@@ -195,8 +211,9 @@ def _parse_in_worker(source: str, source_name: str, config: AnalysisConfig) -> _
             raise AnalysisWorkerError(
                 "ast_worker_failed", "AST analysis worker failed.", worker_pid
             ) from error
-        process.join(timeout=max(0.0, deadline - time.monotonic()))
-        if process.is_alive():
+        remaining = max(0.0, ast_deadline - _monotonic())
+        process.join(timeout=remaining)
+        if process.is_alive() or _monotonic() > ast_deadline:
             raise AnalysisWorkerError(
                 "ast_timeout", "AST analysis exceeded its time limit.", worker_pid
             )
@@ -254,7 +271,9 @@ def analyze_source(
 
     Python's AST parser runs in an isolated spawned process. Ruff receives a temporary ``.py`` file
     through a shell-free subprocess invocation with configuration discovery and
-    cache reads disabled. The temporary directory is removed on every exit path.
+    cache reads disabled. AST and Ruff share one monotonic deadline; bounded process
+    cleanup may extend wall-clock return time slightly beyond that analysis budget.
+    The temporary directory is removed on every exit path or transferred to its cleanup guardian.
     """
 
     analysis_config = config or AnalysisConfig()
@@ -279,7 +298,13 @@ def analyze_source(
             ruff_status=RuffStatus.SKIPPED_EMPTY,
         )
 
-    ast_result = _parse_in_worker(source, display_name, analysis_config)
+    analysis_deadline = _monotonic() + analysis_config.analysis_timeout_seconds
+    ast_result = _parse_in_worker(
+        source,
+        display_name,
+        analysis_config,
+        deadline=analysis_deadline,
+    )
     if ast_result.syntax_error is not None:
         line_number, column_number, error_message = ast_result.syntax_error
         syntax_finding = Finding(
@@ -311,7 +336,12 @@ def analyze_source(
         return AnalysisResult(display_name, (parse_finding,), RuffStatus.SKIPPED_SYNTAX_ERROR)
 
     findings = list(ast_result.findings)
-    ruff_result = _run_ruff(source, display_name, analysis_config)
+    ruff_result = _run_ruff(
+        source,
+        display_name,
+        analysis_config,
+        deadline=analysis_deadline,
+    )
     findings.extend(ruff_result.findings)
     findings.sort(
         key=lambda finding: (
@@ -422,11 +452,45 @@ def _human_column(source_lines: list[str], line_number: int, byte_column: int) -
     return len(prefix) + 1
 
 
-def _run_ruff(source: str, source_name: str, config: AnalysisConfig) -> _RuffResult:
+def _run_ruff(
+    source: str,
+    source_name: str,
+    config: AnalysisConfig,
+    *,
+    deadline: float,
+) -> _RuffResult:
+    stage_started_at = _monotonic()
+    stage_deadline = min(deadline, stage_started_at + config.ruff_timeout_seconds)
+    if stage_started_at >= stage_deadline:
+        return _RuffResult((), RuffStatus.TIMED_OUT, "Ruff analysis exceeded its time limit.")
     try:
-        with tempfile.TemporaryDirectory(prefix="prooftest-ai-ruff-") as temp_directory:
-            temporary_directory = Path(temp_directory)
-            source_path = temporary_directory / "submitted_source.py"
+        temporary_directory = tempfile.TemporaryDirectory(prefix="prooftest-ai-ruff-")
+    except OSError:
+        return _RuffResult((), RuffStatus.FAILED, "Ruff temporary source could not be prepared.")
+
+    try:
+        guardian = _RuffCleanupGuardian()
+    except RuntimeError:
+        temporary_directory.cleanup()
+        return _RuffResult((), RuffStatus.FAILED, "Ruff cleanup could not be initialized safely.")
+
+    process: subprocess.Popen[bytes] | None = None
+    reader: threading.Thread | None = None
+    stdout: Any = None
+    output = bytearray()
+    overflow = threading.Event()
+    reader_failed = threading.Event()
+    timed_out = False
+    handoff = False
+    result: _RuffResult | None = None
+
+    try:
+        temp_path = temporary_directory.name
+        temporary_path = Path(temp_path)
+        source_path = temporary_path / "submitted_source.py"
+        if _monotonic() >= stage_deadline:
+            timed_out = True
+        else:
             source_path.write_text(source, encoding="utf-8")
             command = [
                 config.ruff_executable,
@@ -434,92 +498,137 @@ def _run_ruff(source: str, source_name: str, config: AnalysisConfig) -> _RuffRes
                 "--isolated",
                 "--no-cache",
                 "--cache-dir",
-                str(temporary_directory / "cache"),
+                str(temporary_path / "cache"),
                 "--output-format",
                 "json",
                 str(source_path),
             ]
-            try:
-                process = subprocess.Popen(
-                    command,
-                    cwd=temp_directory,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    shell=False,
-                )
-            except FileNotFoundError:
-                return _RuffResult((), RuffStatus.UNAVAILABLE, "Ruff executable was not found.")
-            except OSError:
-                return _RuffResult(
-                    (), RuffStatus.FAILED, "Ruff could not analyze the temporary source file."
-                )
+            if _monotonic() >= stage_deadline:
+                timed_out = True
+            else:
+                try:
+                    process = subprocess.Popen(
+                        command,
+                        cwd=temp_path,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        shell=False,
+                    )
+                except FileNotFoundError:
+                    result = _RuffResult(
+                        (), RuffStatus.UNAVAILABLE, "Ruff executable was not found."
+                    )
+                except OSError:
+                    result = _RuffResult(
+                        (),
+                        RuffStatus.FAILED,
+                        "Ruff could not analyze the temporary source file.",
+                    )
 
-            output = bytearray()
-            overflow = threading.Event()
+        if process is not None:
+            stdout = process.stdout
 
             def collect_stdout() -> None:
-                assert process.stdout is not None
-                while chunk := process.stdout.read(8192):
-                    remaining = config.max_ruff_output_bytes - len(output)
-                    if remaining > 0:
-                        output.extend(chunk[:remaining])
-                    if len(chunk) > remaining:
-                        overflow.set()
+                assert stdout is not None
+                try:
+                    while chunk := stdout.read(8192):
+                        remaining = config.max_ruff_output_bytes - len(output)
+                        if remaining > 0:
+                            output.extend(chunk[:remaining])
+                        if len(chunk) > remaining:
+                            overflow.set()
+                except (OSError, ValueError):
+                    reader_failed.set()
 
             reader = threading.Thread(target=collect_stdout, daemon=True)
             reader.start()
-            deadline = time.monotonic() + config.ruff_timeout_seconds
-            timed_out = False
             while process.poll() is None:
                 if overflow.is_set():
-                    process.terminate()
                     break
-                if time.monotonic() >= deadline:
+                if _monotonic() >= stage_deadline:
                     timed_out = True
-                    process.terminate()
                     break
-                time.sleep(0.01)
-            try:
-                process.wait(timeout=0.2)
-            except subprocess.TimeoutExpired:
-                if hasattr(process, "kill"):
-                    process.kill()
-                process.wait()
-            reader.join(timeout=1.0)
-            if process.stdout is not None:
-                process.stdout.close()
+                _sleep(0.01)
+            if not timed_out and not overflow.is_set() and _monotonic() > stage_deadline:
+                timed_out = True
+
+            if timed_out or overflow.is_set():
+                reaped = _stop_ruff_process(process)
+            else:
+                # poll() observed process completion and reaped it without waiting.
+                reaped = process.poll() is not None
+            reader.join(timeout=0.2)
+            if not reaped or reader.is_alive():
+                guardian.handoff((process, reader, stdout, temporary_directory))
+                handoff = True
             if overflow.is_set():
-                return _RuffResult(
+                result = _RuffResult(
                     (),
                     RuffStatus.FAILED,
                     f"Ruff output exceeded the {config.max_ruff_output_bytes}-byte limit; findings are unavailable.",
                 )
-            if timed_out:
-                return _RuffResult(
+            elif timed_out:
+                result = _RuffResult(
                     (), RuffStatus.TIMED_OUT, "Ruff analysis exceeded its time limit."
                 )
-            if reader.is_alive():
-                return _RuffResult(
+            elif handoff or reader.is_alive():
+                result = _RuffResult(
                     (), RuffStatus.FAILED, "Ruff output could not be collected safely."
                 )
-            if process.returncode not in (0, 1):
-                return _RuffResult((), RuffStatus.FAILED, "Ruff returned an analysis error.")
-            try:
-                diagnostics = json.loads(output.decode("utf-8", errors="replace") or "[]")
-                if not isinstance(diagnostics, list):
-                    raise TypeError("Ruff JSON output must be a list")
-                ruff_findings = tuple(
-                    _normalize_ruff_diagnostic(item, source_name)
-                    for item in diagnostics
-                    if isinstance(item, dict)
+            elif reader_failed.is_set():
+                result = _RuffResult(
+                    (), RuffStatus.FAILED, "Ruff output could not be collected safely."
                 )
-            except (json.JSONDecodeError, TypeError, ValueError):
-                return _RuffResult(
-                    (), RuffStatus.FAILED, "Ruff returned invalid structured output."
-                )
-            return _RuffResult(ruff_findings, RuffStatus.COMPLETED)
+            elif process.returncode not in (0, 1):
+                result = _RuffResult((), RuffStatus.FAILED, "Ruff returned an analysis error.")
+            else:
+                try:
+                    diagnostics = json.loads(output.decode("utf-8", errors="replace") or "[]")
+                    if not isinstance(diagnostics, list):
+                        raise TypeError("Ruff JSON output must be a list")
+                    ruff_findings = tuple(
+                        _normalize_ruff_diagnostic(item, source_name)
+                        for item in diagnostics
+                        if isinstance(item, dict)
+                    )
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    result = _RuffResult(
+                        (), RuffStatus.FAILED, "Ruff returned invalid structured output."
+                    )
+                else:
+                    result = _RuffResult(ruff_findings, RuffStatus.COMPLETED)
+        elif timed_out:
+            result = _RuffResult((), RuffStatus.TIMED_OUT, "Ruff analysis exceeded its time limit.")
     except OSError:
-        return _RuffResult((), RuffStatus.FAILED, "Ruff temporary source could not be prepared.")
+        result = _RuffResult((), RuffStatus.FAILED, "Ruff temporary source could not be prepared.")
+    finally:
+        if process is not None and not handoff:
+            reaped = process.poll() is not None
+            if not reaped:
+                reaped = _stop_ruff_process(process)
+            if not reaped or (reader is not None and reader.is_alive()):
+                guardian.handoff((process, reader, stdout, temporary_directory))
+                handoff = True
+
+        if not handoff:
+            if reader is not None and reader.is_alive():
+                reader.join(timeout=0.2)
+            if reader is not None and reader.is_alive() and process is not None:
+                guardian.handoff((process, reader, stdout, temporary_directory))
+                handoff = True
+            else:
+                if stdout is not None:
+                    try:
+                        stdout.close()
+                    except (OSError, ValueError):
+                        pass
+                try:
+                    temporary_directory.cleanup()
+                except OSError:
+                    pass
+                guardian.cancel()
+
+    return result or _RuffResult((), RuffStatus.FAILED, "Ruff analysis failed safely.")
 
 
 def _normalize_ruff_diagnostic(diagnostic: dict[str, Any], source_name: str) -> Finding:
@@ -566,3 +675,90 @@ def _truncate(value: str, maximum_length: int) -> str:
     if len(value) <= maximum_length:
         return value
     return value[: maximum_length - 1] + "…"
+
+
+class _RuffCleanupGuardian:
+    """Own Ruff resources if bounded request-thread cleanup cannot finish them."""
+
+    def __init__(self) -> None:
+        self._handoff = threading.Event()
+        self._resources: tuple[Any, Any, Any, Any] | None = None
+        self._thread = threading.Thread(
+            target=self._run,
+            name="prooftest-ruff-cleanup-guardian",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def handoff(self, resources: tuple[Any, Any, Any, Any]) -> None:
+        self._resources = resources
+        self._handoff.set()
+
+    def cancel(self) -> None:
+        """Release the guardian after request-thread cleanup has completed."""
+        self._handoff.set()
+
+    def _run(self) -> None:
+        while not self._handoff.wait(timeout=0.1):
+            pass
+        resources = self._resources
+        if resources is None:
+            return
+        process, reader, stdout, temporary_directory = resources
+
+        # poll() is nonblocking and also reaps an exited child. The guardian owns
+        # the Popen object, reader, pipe, and temporary directory until cleanup ends.
+        poll_interval = threading.Event()
+        while process.poll() is None:
+            try:
+                process.kill()
+            except (OSError, ValueError):
+                pass
+            poll_interval.wait(0.05)
+
+        try:
+            if reader is not None:
+                while reader.is_alive():
+                    reader.join(timeout=0.05)
+            if stdout is not None:
+                try:
+                    stdout.close()
+                except (OSError, ValueError):
+                    pass
+            try:
+                temporary_directory.cleanup()
+            except OSError:
+                pass
+        finally:
+            self._resources = None
+
+
+def _stop_ruff_process(process: Any) -> bool:
+    """Stop and reap Ruff using only bounded waits; return false for handoff."""
+    if process.poll() is not None:
+        return True
+    try:
+        process.terminate()
+    except (OSError, ValueError):
+        pass
+    try:
+        process.wait(timeout=0.2)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except (OSError, ValueError):
+            pass
+        try:
+            process.wait(timeout=0.2)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return False
+    except OSError:
+        try:
+            process.kill()
+        except (OSError, ValueError):
+            pass
+        try:
+            process.wait(timeout=0.2)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return False
+    return process.poll() is not None
