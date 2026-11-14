@@ -34,8 +34,8 @@ class RuntimeCORSMiddleware:
                 self.app,
                 allow_origins=list(origins),
                 allow_credentials=True,
-                allow_methods=["GET"],
-                allow_headers=[],
+                allow_methods=["GET", "POST"],
+                allow_headers=["X-CSRF-Token"],
             )
             self._cors_by_origins[origins] = cors
         await cors(scope, receive, send)

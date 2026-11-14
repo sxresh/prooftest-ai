@@ -8,7 +8,12 @@ from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend.api.dependencies import get_csrf_bootstrap_token, require_frontend_origin
+from backend.api.dependencies import (
+    SESSION_COOKIE_NAME,
+    AuthenticationRuntimeUnavailable,
+    get_csrf_bootstrap_token,
+    require_frontend_origin,
+)
 from backend.api.schemas import APIErrorResponse, CSRFTokenResponse
 from backend.security.google_oidc import GoogleOIDCError
 from backend.security.oidc_transactions import (
@@ -234,4 +239,77 @@ def csrf_bootstrap(
     response.headers["Cache-Control"] = "no-store, private"
     response.headers["Pragma"] = "no-cache"
     response.headers["Vary"] = "Cookie"
+    return response
+
+
+def _logout_error(status_code: int, code: str, message: str, *, clear_cookie: bool) -> Response:
+    error = APIErrorResponse(error={"code": code, "message": message, "request_id": str(uuid4())})
+    response = JSONResponse(status_code=status_code, content=error.model_dump(mode="json"))
+    if clear_cookie:
+        response.delete_cookie(
+            key=SESSION_COOKIE_NAME,
+            path="/",
+            secure=True,
+            httponly=True,
+            samesite="lax",
+        )
+    return response
+
+
+@router.post(
+    "/logout",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"model": APIErrorResponse},
+        status.HTTP_403_FORBIDDEN: {"model": APIErrorResponse},
+        status.HTTP_503_SERVICE_UNAVAILABLE: {"model": APIErrorResponse},
+    },
+)
+def logout(
+    request: Request,
+    _origin: None = Depends(require_frontend_origin),
+) -> Response:
+    """Verify the browser's CSRF proof, revoke its session, and clear the cookie."""
+    runtime = request.app.state.auth_runtime
+    raw_session_token = request.cookies.get(SESSION_COOKIE_NAME, "")
+    try:
+        session = runtime.sessions.validate_session(raw_session_token, touch=False)
+    except SQLAlchemyError:
+        raise AuthenticationRuntimeUnavailable from None
+    if session is None:
+        return _logout_error(
+            status.HTTP_401_UNAUTHORIZED,
+            "unauthenticated",
+            "Authentication is required.",
+            clear_cookie=True,
+        )
+
+    csrf_token = request.headers.get("x-csrf-token", "")
+    try:
+        verification = runtime.csrf.verify(raw_session_token, csrf_token)
+    except SQLAlchemyError:
+        raise AuthenticationRuntimeUnavailable from None
+    if not verification.valid:
+        return _logout_error(
+            status.HTTP_403_FORBIDDEN,
+            "csrf_invalid",
+            "CSRF validation failed.",
+            clear_cookie=False,
+        )
+
+    try:
+        # A false result after validation represents an already-revoked or removed row;
+        # the request has already proved possession of the session-bound CSRF token.
+        runtime.sessions.revoke_session(raw_session_token)
+    except SQLAlchemyError:
+        raise AuthenticationRuntimeUnavailable from None
+
+    response = Response(status_code=status.HTTP_204_NO_CONTENT)
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="lax",
+    )
     return response
