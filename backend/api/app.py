@@ -15,6 +15,8 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session as ORMSession
 from sqlalchemy.orm import sessionmaker
 
+from backend.api.analyses import AnalysisBodyLimitMiddleware
+from backend.api.analyses import router as analyses_router
 from backend.api.auth import router as auth_router
 from backend.api.dependencies import (
     AuthenticationRuntimeUnavailable,
@@ -126,6 +128,8 @@ def create_app(
         lifespan=lifespan,
     )
 
+    # Add the body limiter first so exact-origin CORS wraps its early 413 response.
+    application.add_middleware(AnalysisBodyLimitMiddleware)
     application.add_middleware(
         RuntimeCORSMiddleware,
         origins_provider=lambda: (
@@ -160,6 +164,7 @@ def create_app(
         )
 
     application.include_router(auth_router)
+    application.include_router(analyses_router)
 
     @application.get("/health")
     def health() -> dict[str, str]:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 from sqlalchemy import Engine, create_engine, text
@@ -56,12 +56,23 @@ def create_session_factory(engine: Engine) -> sessionmaker[ORMSession]:
 
 
 @contextmanager
-def session_scope(factory: sessionmaker[ORMSession]) -> Iterator[ORMSession]:
+def session_scope(
+    factory: sessionmaker[ORMSession],
+    *,
+    before_commit: Callable[[], None] | None = None,
+    after_commit: Callable[[], None] | None = None,
+) -> Iterator[ORMSession]:
     """Commit on success and always roll back failures and close the session."""
     session = factory()
     try:
         yield session
-        session.commit()
+        if before_commit is not None:
+            before_commit()
+        try:
+            session.commit()
+        finally:
+            if after_commit is not None and before_commit is not None:
+                after_commit()
     except BaseException:
         session.rollback()
         raise
