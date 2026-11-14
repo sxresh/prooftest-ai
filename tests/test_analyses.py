@@ -7,7 +7,8 @@ import base64
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from threading import Event
 from uuid import UUID
 
@@ -29,7 +30,7 @@ from backend.persistence.analyses import (
     AnalysisClaimUnavailable,
     AnalysisRepository,
 )
-from backend.persistence.models import Analysis, Base, User
+from backend.persistence.models import AIUsageCall, Analysis, Base, Suggestion, User
 from backend.persistence.models import Finding as FindingRecord
 from backend.security.tokens import CSRFKeyRing
 
@@ -102,6 +103,16 @@ def _post(client: TestClient, payload: object | None = None, **kwargs):
         },
         **kwargs,
     )
+
+
+def _delete_analysis(client: TestClient, path: str, *, origin: str | None = ORIGIN):
+    headers: dict[str, str] = {}
+    if origin is not None:
+        headers["Origin"] = origin
+    csrf_response = client.get("/auth/csrf", headers={"Origin": ORIGIN})
+    if csrf_response.status_code == 200:
+        headers["X-CSRF-Token"] = csrf_response.json()["csrf_token"]
+    return client.delete(path, headers=headers)
 
 
 def _assert_error(response: httpx.Response, status: int, code: str) -> None:
@@ -721,3 +732,210 @@ def test_completion_database_failure_removes_transient_claim(
     assert "sensitive commit detail" not in response.text
     with app.state.auth_runtime.session_factory() as db:
         assert db.scalar(select(Analysis.id).where(Analysis.owner_user_id == user_id)) is None
+
+
+def test_history_cursor_pages_are_owner_scoped_and_metadata_only(
+    analysis_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _app, _user_id = analysis_client
+    monkeypatch.setattr("backend.api.analyses.analyze_source", lambda *_args: _valid_result())
+    first = _post(client)
+    second = _post(client)
+    assert first.status_code == second.status_code == 201
+
+    page_one = client.get("/api/v1/analyses?limit=1")
+    assert page_one.status_code == 200
+    page_one_body = page_one.json()
+    assert len(page_one_body["items"]) == 1
+    assert page_one_body["next_cursor"]
+    assert "source_text" not in page_one.text
+    assert "pass\\n" not in page_one.text
+
+    page_two = client.get(
+        "/api/v1/analyses", params={"limit": 1, "cursor": page_one_body["next_cursor"]}
+    )
+    assert page_two.status_code == 200
+    assert len(page_two.json()["items"]) == 1
+    assert page_two.json()["next_cursor"] is None
+    assert page_one_body["items"][0]["analysis_id"] != page_two.json()["items"][0]["analysis_id"]
+
+
+def test_history_rejects_invalid_cursor_with_safe_error(analysis_client) -> None:
+    client, _app, _user_id = analysis_client
+    response = client.get("/api/v1/analyses?cursor=not-a-valid-cursor!")
+    _assert_error(response, 400, "invalid_cursor")
+    assert "not-a-valid-cursor" not in response.text
+
+
+def test_analysis_detail_returns_findings_without_source(analysis_client, monkeypatch) -> None:
+    client, _app, _user_id = analysis_client
+    monkeypatch.setattr("backend.api.analyses.analyze_source", lambda *_args: _valid_result())
+    created = _post(client)
+    analysis_id = created.json()["analysis_id"]
+
+    response = client.get(f"/api/v1/analyses/{analysis_id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["analysis_id"] == analysis_id
+    assert body["filename"] == "sample.py"
+    assert body["findings"][0]["rule_id"] == "AST100"
+    assert body["findings"][0]["source_location"] == "sample.py:1:1"
+    assert "source_text" not in response.text
+    assert "pass\\n" not in response.text
+
+
+def test_detail_and_delete_hide_foreign_owned_analysis(analysis_client, monkeypatch) -> None:
+    client, app, _owner_id = analysis_client
+    monkeypatch.setattr("backend.api.analyses.analyze_source", lambda *_args: _valid_result())
+    created = _post(client)
+    analysis_id = created.json()["analysis_id"]
+    runtime = app.state.auth_runtime
+    with runtime.session_factory.begin() as db:
+        other = User(oidc_issuer="https://issuer.example", oidc_subject="other-history-user")
+        db.add(other)
+        db.flush()
+        other_id = other.id
+    other_session = runtime.sessions.create_session(other_id)
+    client.cookies.set(
+        SESSION_COOKIE_NAME,
+        other_session.session_token,
+        domain="app.example.test",
+        path="/",
+    )
+
+    detail = client.get(f"/api/v1/analyses/{analysis_id}")
+    deletion = _delete_analysis(client, f"/api/v1/analyses/{analysis_id}")
+    history = client.get("/api/v1/analyses")
+    missing_detail = client.get("/api/v1/analyses/an_00000000-0000-0000-0000-000000000000")
+    missing_delete = _delete_analysis(
+        client, "/api/v1/analyses/an_00000000-0000-0000-0000-000000000000"
+    )
+
+    _assert_error(detail, 404, "analysis_not_found")
+    _assert_error(deletion, 404, "analysis_not_found")
+    _assert_error(missing_detail, 404, "analysis_not_found")
+    _assert_error(missing_delete, 404, "analysis_not_found")
+    assert history.status_code == 200
+    assert history.json()["items"] == []
+    for inaccessible in (detail, deletion, missing_detail, missing_delete):
+        assert inaccessible.json()["error"]["message"] == "The analysis was not found."
+    with runtime.session_factory() as db:
+        assert db.scalar(select(Analysis.id)) is not None
+
+
+def test_delete_completed_analysis_cascades_and_detaches_usage_ledger(
+    analysis_client, monkeypatch
+) -> None:
+    client, app, _user_id = analysis_client
+    monkeypatch.setattr("backend.api.analyses.analyze_source", lambda *_args: _valid_result())
+    created = _post(client)
+    analysis_id = UUID(created.json()["analysis_id"].removeprefix("an_"))
+    with app.state.auth_runtime.session_factory.begin() as db:
+        db.add(
+            Suggestion(
+                analysis_id=analysis_id,
+                ordinal=0,
+                text="Consider a clearer name.",
+                advisory=True,
+                model_identifier="test-model",
+            )
+        )
+        db.add(
+            AIUsageCall(
+                analysis_id=analysis_id,
+                day_utc=date.today(),
+                state="reserved",
+                reserved_cost_usd=Decimal("0"),
+                model_identifier="test-model",
+                retention_expires_at=datetime.now(UTC) + timedelta(days=62),
+            )
+        )
+
+    response = _delete_analysis(client, f"/api/v1/analyses/an_{analysis_id}")
+
+    assert response.status_code == 204
+    assert response.content == b""
+    with app.state.auth_runtime.session_factory() as db:
+        assert db.get(Analysis, analysis_id) is None
+        assert (
+            db.scalar(select(FindingRecord.id).where(FindingRecord.analysis_id == analysis_id))
+            is None
+        )
+        assert db.scalar(select(Suggestion.id).where(Suggestion.analysis_id == analysis_id)) is None
+        usage = db.scalar(select(AIUsageCall).where(AIUsageCall.analysis_id.is_(None)))
+        assert usage is not None
+
+
+def test_delete_expired_completed_is_allowed_but_processing_claim_is_not(
+    analysis_client, monkeypatch
+) -> None:
+    client, app, user_id = analysis_client
+    monkeypatch.setattr("backend.api.analyses.analyze_source", lambda *_args: _valid_result())
+    completed = _post(client)
+    expired_id = UUID(completed.json()["analysis_id"].removeprefix("an_"))
+    with app.state.auth_runtime.session_factory.begin() as db:
+        analysis = db.get(Analysis, expired_id)
+        analysis.retention_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    claim = AnalysisRepository(app.state.auth_runtime.session_factory).create_claim(
+        user_id, False, time.monotonic() + 20
+    )
+
+    expired_detail = client.get(f"/api/v1/analyses/an_{expired_id}")
+    expired_delete = _delete_analysis(client, f"/api/v1/analyses/an_{expired_id}")
+    processing_delete = _delete_analysis(client, f"/api/v1/analyses/an_{claim.id}")
+
+    _assert_error(expired_detail, 404, "analysis_not_found")
+    assert expired_delete.status_code == 204
+    _assert_error(processing_delete, 404, "analysis_not_found")
+    with app.state.auth_runtime.session_factory() as db:
+        assert db.get(Analysis, claim.id).status == "processing"
+
+
+def test_delete_requires_exact_origin_and_valid_csrf(analysis_client, monkeypatch) -> None:
+    client, app, _user_id = analysis_client
+    monkeypatch.setattr("backend.api.analyses.analyze_source", lambda *_args: _valid_result())
+    created = _post(client)
+    analysis_id = created.json()["analysis_id"]
+    csrf = client.get("/auth/csrf", headers={"Origin": ORIGIN}).json()["csrf_token"]
+
+    rejected_origin = client.delete(
+        f"/api/v1/analyses/{analysis_id}",
+        headers={"Origin": "https://untrusted.example", "X-CSRF-Token": csrf},
+    )
+    invalid_csrf = client.delete(
+        f"/api/v1/analyses/{analysis_id}",
+        headers={"Origin": ORIGIN, "X-CSRF-Token": "invalid-proof"},
+    )
+
+    _assert_error(rejected_origin, 403, "origin_not_allowed")
+    _assert_error(invalid_csrf, 403, "csrf_invalid")
+    with app.state.auth_runtime.session_factory() as db:
+        assert db.scalar(select(Analysis.id)) is not None
+
+
+def test_cors_preflight_allows_delete_only_for_configured_origin(analysis_client) -> None:
+    client, _app, _user_id = analysis_client
+    preflight = client.options(
+        "/api/v1/analyses/an_example",
+        headers={
+            "Origin": ORIGIN,
+            "Access-Control-Request-Method": "DELETE",
+            "Access-Control-Request-Headers": "x-csrf-token",
+        },
+    )
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == ORIGIN
+    assert preflight.headers["access-control-allow-credentials"] == "true"
+    assert "DELETE" in preflight.headers["access-control-allow-methods"]
+    assert "*" not in preflight.headers["access-control-allow-origin"]
+
+    rejected = client.options(
+        "/api/v1/analyses/an_example",
+        headers={
+            "Origin": "https://untrusted.example",
+            "Access-Control-Request-Method": "DELETE",
+        },
+    )
+    assert rejected.status_code == 400
+    assert "access-control-allow-origin" not in rejected.headers

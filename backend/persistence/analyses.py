@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TypeVar
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, delete, func, select, update
+from sqlalchemy import DateTime, and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as ORMSession
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import selectinload, sessionmaker
+from sqlalchemy.orm.exc import StaleDataError
 
 from backend.analysis_engine import AnalysisResult
 from backend.persistence.database import session_scope
-from backend.persistence.models import Analysis, Finding
+from backend.persistence.models import Analysis, Finding, Suggestion
 
 T = TypeVar("T")
 PROCESSING_LEASE_SECONDS = 20
@@ -32,6 +37,24 @@ class AnalysisClaimUnavailable(Exception):
 
 class AnalysisOperationExpired(Exception):
     """The API operation deadline elapsed before a persistence commit could begin."""
+
+
+class InvalidAnalysisCursor(ValueError):
+    """A history cursor is malformed or uses an unsupported version."""
+
+
+@dataclass(frozen=True)
+class AnalysisHistoryRecord:
+    """One completed analysis and its bounded child counts for history output."""
+
+    analysis: Analysis
+    finding_count: int
+    suggestion_count: int
+
+
+MAX_HISTORY_PAGE_SIZE = 50
+_CURSOR_VERSION = "v1"
+_CURSOR_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,512}$")
 
 
 class AnalysisRepository:
@@ -163,6 +186,98 @@ class AnalysisRepository:
                 )
             )
 
+    def list_completed(
+        self,
+        owner_user_id: UUID,
+        limit: int,
+        cursor: str | None = None,
+    ) -> tuple[list[AnalysisHistoryRecord], str | None]:
+        """Return one owner's unexpired completed page and its next opaque cursor."""
+        if not 1 <= limit <= MAX_HISTORY_PAGE_SIZE:
+            raise ValueError("History page size is outside the allowed range.")
+        after = _decode_history_cursor(cursor) if cursor is not None else None
+        finding_count = (
+            select(func.count(Finding.id))
+            .where(Finding.analysis_id == Analysis.id)
+            .correlate(Analysis)
+            .scalar_subquery()
+        )
+        suggestion_count = (
+            select(func.count(Suggestion.id))
+            .where(Suggestion.analysis_id == Analysis.id)
+            .correlate(Analysis)
+            .scalar_subquery()
+        )
+        with session_scope(self._factory) as db:
+            statement = select(Analysis, finding_count, suggestion_count).where(
+                Analysis.owner_user_id == owner_user_id,
+                Analysis.status == "completed",
+                Analysis.retention_expires_at > _database_now(db),
+            )
+            if after is not None:
+                created_at, analysis_id = after
+                statement = statement.where(
+                    or_(
+                        Analysis.created_at < created_at,
+                        and_(Analysis.created_at == created_at, Analysis.id < analysis_id),
+                    )
+                )
+            rows = db.execute(
+                statement.order_by(Analysis.created_at.desc(), Analysis.id.desc()).limit(limit + 1)
+            ).all()
+
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        records = [
+            AnalysisHistoryRecord(analysis, int(findings), int(suggestions))
+            for analysis, findings, suggestions in page_rows
+        ]
+        next_cursor = _encode_history_cursor(records[-1].analysis) if has_more and records else None
+        return records, next_cursor
+
+    def get_completed(self, analysis_id: UUID, owner_user_id: UUID) -> Analysis | None:
+        """Load an owner's retained completed analysis and ordered response children."""
+        with session_scope(self._factory) as db:
+            return db.scalar(
+                select(Analysis)
+                .options(
+                    selectinload(Analysis.findings),
+                    selectinload(Analysis.suggestions),
+                )
+                .where(
+                    Analysis.id == analysis_id,
+                    Analysis.owner_user_id == owner_user_id,
+                    Analysis.status == "completed",
+                    Analysis.retention_expires_at > _database_now(db),
+                )
+            )
+
+    def delete_completed(self, analysis_id: UUID, owner_user_id: UUID) -> bool:
+        """Delete only this owner's completed analysis; expiration does not prevent deletion."""
+        try:
+            with session_scope(self._factory) as db:
+                analysis = db.scalar(
+                    select(Analysis)
+                    .options(
+                        selectinload(Analysis.findings),
+                        selectinload(Analysis.suggestions),
+                        selectinload(Analysis.ai_usage_calls),
+                    )
+                    .where(
+                        Analysis.id == analysis_id,
+                        Analysis.owner_user_id == owner_user_id,
+                        Analysis.status == "completed",
+                    )
+                    .with_for_update()
+                )
+                if analysis is None:
+                    return False
+                db.delete(analysis)
+            return True
+        except StaleDataError:
+            # Another delete committed after this transaction read the row.
+            return False
+
     def _has_active_claim(self, owner_user_id: UUID) -> bool:
         with self._factory() as db:
             return (
@@ -185,3 +300,32 @@ def _database_now(db: ORMSession):
     if db.get_bind().dialect.name == "sqlite":
         return func.strftime("%Y-%m-%d %H:%M:%f", "now", type_=DateTime(timezone=True))
     raise RuntimeError("Analysis lease checks require PostgreSQL or SQLite.")
+
+
+def _encode_history_cursor(analysis: Analysis) -> str:
+    """Encode only cursor version, timestamp, and analysis UUID using Base64URL."""
+    created_at = analysis.created_at
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=UTC)
+    payload = f"{_CURSOR_VERSION}|{created_at.astimezone(UTC).isoformat()}|{analysis.id}"
+    return base64.urlsafe_b64encode(payload.encode("ascii")).decode("ascii").rstrip("=")
+
+
+def _decode_history_cursor(cursor: str) -> tuple[datetime, UUID]:
+    """Strictly decode a versioned Base64URL timestamp/UUID cursor."""
+    if not _CURSOR_PATTERN.fullmatch(cursor):
+        raise InvalidAnalysisCursor
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        raw = base64.b64decode(padded, altchars=b"-_", validate=True)
+        if base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") != cursor:
+            raise InvalidAnalysisCursor
+        version, timestamp_value, analysis_id_value = raw.decode("ascii").split("|", 2)
+        if version != _CURSOR_VERSION:
+            raise InvalidAnalysisCursor
+        created_at = datetime.fromisoformat(timestamp_value)
+        if created_at.tzinfo is None or created_at.utcoffset() is None:
+            raise InvalidAnalysisCursor
+        return created_at.astimezone(UTC), UUID(analysis_id_value)
+    except (UnicodeDecodeError, ValueError, binascii.Error):
+        raise InvalidAnalysisCursor from None

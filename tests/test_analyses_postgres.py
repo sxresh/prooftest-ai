@@ -6,6 +6,8 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from threading import Event
 from uuid import uuid4
 
@@ -23,7 +25,7 @@ from backend.persistence.analyses import (
     AnalysisRepository,
 )
 from backend.persistence.database import session_scope
-from backend.persistence.models import Analysis, Finding, User
+from backend.persistence.models import AIUsageCall, Analysis, Finding, Suggestion, User
 
 
 def _target(url: URL) -> tuple[str, str | None, int | None, str | None]:
@@ -58,7 +60,10 @@ def postgres_analysis_factory():
     try:
         with engine.connect() as connection:
             inspector = inspect(connection)
-            if not all(inspector.has_table(name) for name in ("users", "analyses", "findings")):
+            if not all(
+                inspector.has_table(name)
+                for name in ("users", "analyses", "findings", "suggestions", "ai_usage_calls")
+            ):
                 pytest.skip("Required analysis tables are absent; migrations are not run here.")
             index_names = {index["name"] for index in inspector.get_indexes("analyses")}
             if "uq_analyses_one_processing_per_owner" not in index_names:
@@ -203,3 +208,54 @@ def test_postgres_completion_lock_wins_against_expired_claim_reclamation(
         assert db.get(Analysis, new_claim.id).status == "processing"
         assert len(db.scalars(select(Finding).where(Finding.analysis_id == claim.id)).all()) == 1
     repository.remove_claim(new_claim.id, user_id)
+
+
+def test_postgres_history_owner_scope_and_delete_cascades(postgres_analysis_context) -> None:
+    _engine, factory, user_id = postgres_analysis_context
+    repository = AnalysisRepository(factory)
+    claim = repository.create_claim(user_id, False, time.monotonic() + 20)
+    repository.complete_claim(
+        analysis_id=claim.id,
+        owner_user_id=user_id,
+        source_name="sample.py",
+        result=_result(),
+        response_builder=lambda _analysis, _findings: None,
+    )
+    with session_scope(factory) as db:
+        db.add(
+            Suggestion(
+                analysis_id=claim.id,
+                ordinal=0,
+                text="Use a descriptive name.",
+                advisory=True,
+                model_identifier="test-model",
+            )
+        )
+        db.add(
+            AIUsageCall(
+                analysis_id=claim.id,
+                day_utc=date.today(),
+                state="reserved",
+                reserved_cost_usd=Decimal("0"),
+                model_identifier="test-model",
+                retention_expires_at=datetime.now(UTC) + timedelta(days=62),
+            )
+        )
+
+    records, cursor = repository.list_completed(user_id, 1)
+    assert cursor is None
+    assert len(records) == 1
+    assert records[0].analysis.id == claim.id
+    assert records[0].finding_count == 1
+    assert records[0].suggestion_count == 1
+    assert repository.get_completed(claim.id, uuid4()) is None
+    assert repository.delete_completed(claim.id, uuid4()) is False
+
+    assert repository.delete_completed(claim.id, user_id) is True
+    assert repository.delete_completed(claim.id, user_id) is False
+    with factory() as db:
+        assert db.get(Analysis, claim.id) is None
+        assert db.scalar(select(Finding.id).where(Finding.analysis_id == claim.id)) is None
+        assert db.scalar(select(Suggestion.id).where(Suggestion.analysis_id == claim.id)) is None
+        usage = db.scalar(select(AIUsageCall).where(AIUsageCall.analysis_id.is_(None)))
+        assert usage is not None

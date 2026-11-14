@@ -16,7 +16,7 @@ class RuntimeCORSMiddleware:
     def __init__(self, app: ASGIApp, *, origins_provider: OriginProvider) -> None:
         self.app = app
         self._origins_provider = origins_provider
-        self._cors_by_origins: dict[tuple[str, ...], CORSMiddleware] = {}
+        self._cors_by_policy: dict[tuple[tuple[str, ...], tuple[str, ...]], CORSMiddleware] = {}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -28,14 +28,21 @@ class RuntimeCORSMiddleware:
             await self.app(scope, receive, send)
             return
 
-        cors = self._cors_by_origins.get(origins)
+        path = scope.get("path", "")
+        methods = (
+            ("GET", "POST", "DELETE")
+            if path == "/api/v1/analyses" or path.startswith("/api/v1/analyses/")
+            else ("GET", "POST")
+        )
+        policy = (origins, methods)
+        cors = self._cors_by_policy.get(policy)
         if cors is None:
             cors = CORSMiddleware(
                 self.app,
                 allow_origins=list(origins),
                 allow_credentials=True,
-                allow_methods=["GET", "POST"],
+                allow_methods=list(methods),
                 allow_headers=["X-CSRF-Token"],
             )
-            self._cors_by_origins[origins] = cors
+            self._cors_by_policy[policy] = cors
         await cors(scope, receive, send)

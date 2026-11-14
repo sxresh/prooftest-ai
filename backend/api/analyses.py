@@ -11,7 +11,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -21,21 +21,30 @@ from backend.analysis_engine import (
     AnalysisWorkerError,
     analyze_source,
 )
-from backend.api.dependencies import AuthenticatedPrincipal, get_authenticated_principal
+from backend.api.dependencies import (
+    SESSION_COOKIE_NAME,
+    AuthenticatedPrincipal,
+    get_authenticated_principal,
+    require_frontend_origin,
+)
 from backend.api.schemas import (
     MAX_SOURCE_BYTES,
     MAX_SOURCE_LINES,
     AIAssistanceResponse,
+    AnalysisHistoryItem,
+    AnalysisHistoryResponse,
     AnalysisRequest,
     AnalysisResponse,
     APIErrorResponse,
     FindingResponse,
+    SuggestionResponse,
 )
 from backend.persistence.analyses import (
     ActiveAnalysisExists,
     AnalysisClaimUnavailable,
     AnalysisOperationExpired,
     AnalysisRepository,
+    InvalidAnalysisCursor,
 )
 from backend.persistence.models import Analysis, Finding
 
@@ -388,3 +397,147 @@ def _utc_timestamp(value: datetime | None) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value
+
+
+def _analysis_uuid(value: str) -> UUID | None:
+    """Parse the public analysis identifier without exposing validation details."""
+    identifier = value.removeprefix("an_")
+    try:
+        return UUID(identifier)
+    except (ValueError, AttributeError):
+        return None
+
+
+@router.get("", response_model=AnalysisHistoryResponse)
+def list_analyses(
+    request: Request,
+    principal: AuthenticatedPrincipal = Depends(get_authenticated_principal),
+) -> AnalysisHistoryResponse | JSONResponse:
+    """Return one authenticated owner's retained completed analyses."""
+    limit_values = request.query_params.getlist("limit")
+    cursor_values = request.query_params.getlist("cursor")
+    if len(limit_values) > 1 or len(cursor_values) > 1:
+        return _error_response(422, "invalid_input", "The request is invalid.")
+    try:
+        limit = int(limit_values[0]) if limit_values else 20
+        if not 1 <= limit <= 50:
+            return _error_response(422, "invalid_input", "The request is invalid.")
+    except ValueError:
+        return _error_response(422, "invalid_input", "The request is invalid.")
+
+    repository = AnalysisRepository(request.app.state.auth_runtime.session_factory)
+    try:
+        records, next_cursor = repository.list_completed(
+            principal.user_id, limit, cursor_values[0] if cursor_values else None
+        )
+        items = [
+            AnalysisHistoryItem(
+                analysis_id=f"an_{record.analysis.id}",
+                status="completed",
+                filename=record.analysis.source_name or "",
+                created_at=_utc_timestamp(record.analysis.created_at),
+                completed_at=_utc_timestamp(record.analysis.finished_at),
+                finding_count=record.finding_count,
+                suggestion_count=record.suggestion_count,
+                ruff_status=record.analysis.ruff_status,
+                findings_truncated=record.analysis.findings_truncated,
+                ai_status=record.analysis.ai_status,
+            )
+            for record in records
+        ]
+        return AnalysisHistoryResponse(items=items, next_cursor=next_cursor)
+    except InvalidAnalysisCursor:
+        return _error_response(400, "invalid_cursor", "The history cursor is invalid.")
+    except Exception:
+        return _error_response(503, "analysis_unavailable", "Analysis is temporarily unavailable.")
+
+
+@router.get("/{analysis_id}", response_model=AnalysisResponse)
+def get_analysis(
+    analysis_id: str,
+    request: Request,
+    principal: AuthenticatedPrincipal = Depends(get_authenticated_principal),
+) -> AnalysisResponse | JSONResponse:
+    """Return one retained analysis only when it belongs to the authenticated owner."""
+    parsed_id = _analysis_uuid(analysis_id)
+    if parsed_id is None:
+        return _error_response(404, "analysis_not_found", "The analysis was not found.")
+    repository = AnalysisRepository(request.app.state.auth_runtime.session_factory)
+    try:
+        analysis = repository.get_completed(parsed_id, principal.user_id)
+        if analysis is None:
+            return _error_response(404, "analysis_not_found", "The analysis was not found.")
+        filename = analysis.source_name or ""
+        findings = [
+            FindingResponse(
+                finding_id=f"fd_{finding.id}",
+                category="static_analysis",
+                rule_id=finding.rule_id,
+                origin=finding.origin,
+                title=finding.title,
+                message=finding.description,
+                severity=finding.severity,
+                file_path=filename,
+                line_start=finding.line_number,
+                line_end=finding.line_number,
+                column_start=finding.column_number,
+                source_location=f"{filename}:{finding.line_number}:{finding.column_number}",
+            )
+            for finding in analysis.findings
+        ]
+        suggestions = [
+            SuggestionResponse(
+                suggestion_id=f"sg_{suggestion.id}",
+                text=suggestion.text,
+                advisory=True,
+                model_identifier=suggestion.model_identifier,
+            )
+            for suggestion in analysis.suggestions
+        ]
+        return AnalysisResponse(
+            request_id=f"req_{uuid4()}",
+            analysis_id=f"an_{analysis.id}",
+            status="completed",
+            created_at=_utc_timestamp(analysis.created_at),
+            completed_at=_utc_timestamp(analysis.finished_at),
+            filename=filename,
+            ruff_status=analysis.ruff_status,
+            ruff_message=analysis.ruff_message,
+            findings_truncated=analysis.findings_truncated,
+            findings=findings,
+            suggestions=suggestions,
+            ai_assistance=AIAssistanceResponse(
+                status=analysis.ai_status,
+                code=analysis.ai_code,
+            ),
+        )
+    except Exception:
+        return _error_response(503, "analysis_unavailable", "Analysis is temporarily unavailable.")
+
+
+@router.delete("/{analysis_id}", status_code=204)
+def delete_analysis(
+    analysis_id: str,
+    request: Request,
+    _origin: None = Depends(require_frontend_origin),
+    principal: AuthenticatedPrincipal = Depends(get_authenticated_principal),
+) -> Response:
+    """Verify browser origin and CSRF proof before deleting an owner's completed analysis."""
+    parsed_id = _analysis_uuid(analysis_id)
+    if parsed_id is None:
+        return _error_response(404, "analysis_not_found", "The analysis was not found.")
+    raw_session_token = request.cookies.get(SESSION_COOKIE_NAME, "")
+    csrf_token = request.headers.get("x-csrf-token", "")
+    try:
+        verification = request.app.state.auth_runtime.csrf.verify(raw_session_token, csrf_token)
+    except Exception:
+        return _error_response(503, "analysis_unavailable", "Analysis is temporarily unavailable.")
+    if not verification.valid:
+        return _error_response(403, "csrf_invalid", "CSRF validation failed.")
+    repository = AnalysisRepository(request.app.state.auth_runtime.session_factory)
+    try:
+        if not repository.delete_completed(parsed_id, principal.user_id):
+            return _error_response(404, "analysis_not_found", "The analysis was not found.")
+        return Response(status_code=204)
+    except Exception:
+        return _error_response(503, "analysis_unavailable", "Analysis is temporarily unavailable.")

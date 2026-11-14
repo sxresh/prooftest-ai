@@ -173,7 +173,7 @@ Never expose source, credentials, stack traces, worker details, or raw provider 
 
 Every history/detail/delete operation requires authentication and must constrain the database query by the current user's ID. Deleting an analysis removes its findings and suggestions; the usage ledger is retained with `analysis_id` set to null. No project IDs or source excerpts are returned. Failed attempt rows are not listed as successful analyses.
 
-**Proposed history contract; requires approval:** `GET /api/v1/analyses?limit=20&cursor=...`, with default limit 20, maximum 50, keyset order `created_at DESC, analysis_id DESC`, and an opaque cursor. Return only completed analyses owned by the authenticated user. Failed attempts are excluded. Proposed response:
+**Approved history contract:** `GET /api/v1/analyses?limit=20&cursor=...` requires authentication. `limit` defaults to 20 and must be between 1 and 50. Pagination uses descending keyset order `(created_at, id)` and fetches `limit + 1` rows to determine whether another page exists. The opaque cursor is versioned Base64URL and contains only `created_at` and the analysis UUID. The cursor never supplies or changes the owner filter. A malformed or unsupported cursor returns `400 invalid_cursor` using the standard safe error envelope. Return only the authenticated owner's completed analyses whose retention has not expired; exclude processing and failed attempts. The response is `AnalysisHistoryResponse`:
 
 ```json
 {
@@ -195,9 +195,11 @@ Every history/detail/delete operation requires authentication and must constrain
 }
 ```
 
-History contains no source text, credentials, or excerpts. Exact pagination limits, cursor encoding, item fields, and `404` choice for missing/foreign IDs remain proposals until approved.
+History contains no source text, credentials, or source excerpts. Each item contains only the approved metadata fields shown above.
 
-**Proposed detail/delete behavior:** `GET /api/v1/analyses/{analysis_id}` returns `200` and the same full response shape as a successful POST; return a non-disclosing `404` for missing or not-owned IDs. `DELETE /api/v1/analyses/{analysis_id}` returns `204` with no body; recommend `404` for missing or not-owned IDs. Deletion removes findings/suggestions according to the approved cascade and retains the detached aggregate usage ledger as documented in the database design. Exact status behavior requires approval.
+**Approved detail behavior:** `GET /api/v1/analyses/{analysis_id}` requires authentication and returns `200` with the same full `AnalysisResponse` shape as a successful POST, including findings and suggestions. It returns the same non-disclosing `404 analysis_not_found` for nonexistent, foreign-owned, expired, or otherwise ineligible analyses.
+
+**Approved deletion behavior:** `DELETE /api/v1/analyses/{analysis_id}` requires authentication, an exact configured `Origin`, and a valid session-bound CSRF token in `X-CSRF-Token`. It deletes only an owner-owned completed analysis. Expired completed analyses remain deletable; processing analyses are ineligible. Missing, foreign-owned, and non-completed targets all receive the same non-disclosing `404 analysis_not_found`. Rejected Origins return `403 origin_not_allowed`; missing or invalid CSRF proofs return `403 csrf_invalid`. Success returns `204 No Content` with an empty body. Findings and suggestions are deleted through their existing cascades; the AI usage ledger remains with `analysis_id` set to null. Credentialed CORS permits DELETE only for configured frontend origins and permits the `X-CSRF-Token` header.
 
 Completed results follow the approved 30-day retention period. Failed-attempt metadata follows the approved 24-hour retention period and is not successful history. Expired rows must not be exposed as retained history; cleanup behavior is a persistence/runtime responsibility.
 

@@ -1,6 +1,6 @@
 # ProofTest AI Security Design (Proposed)
 
-> **Status:** The six-member team approved the Milestone 4D authentication and session design recorded in `MVP_DECISIONS.md`. The Google OIDC provider adapter, OIDC transaction service, runtime composition, login and callback routes, identity provisioning, session issuance, authenticated CSRF bootstrap, and logout route are implemented. Protected analysis/history routes remain unimplemented. The requirements in `AGENTS.md` remain controlling.
+> **Status:** The six-member team approved the Milestone 4D authentication and session design recorded in `MVP_DECISIONS.md`. The Google OIDC provider adapter, OIDC transaction service, runtime composition, login and callback routes, identity provisioning, session issuance, authenticated CSRF bootstrap, and logout route are implemented. The authenticated synchronous analysis endpoint and owner-scoped analysis history, detail, and deletion routes are implemented. The requirements in `AGENTS.md` remain controlling.
 
 ## Security goals and boundaries
 
@@ -79,4 +79,4 @@ Provision the same key set to every application instance through its environment
 
 ## Decisions and implementation prerequisites
 
-The Google OIDC adapter, transaction service, runtime composition, login and callback routes, identity provisioning, session issuance, authenticated CSRF bootstrap, and logout integration are implemented. Protected analysis/history routes remain future work. The approved identity, session, CSRF, and transaction decisions remain in force. GitHub permission flow before GitHub input is enabled; production secrets-manager/workload-identity selection; operational rate-limit implementation; backup deletion timing; logging/monitoring; and incident response remain unresolved. Docker execution remains outside the approved MVP and requires a separate future scope decision.
+The Google OIDC adapter, transaction service, runtime composition, login and callback routes, identity provisioning, session issuance, authenticated CSRF bootstrap, logout integration, synchronous static-analysis endpoint, and owner-scoped history/detail/deletion routes are implemented. The approved identity, session, CSRF, transaction, analysis ownership, retention, and deletion decisions remain in force. GitHub permission flow before GitHub input is enabled; production secrets-manager/workload-identity selection; operational rate-limit implementation; backup deletion timing; logging/monitoring; and incident response remain unresolved. Docker execution remains outside the approved MVP and requires a separate future scope decision.
