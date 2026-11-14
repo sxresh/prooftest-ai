@@ -1,11 +1,11 @@
 # ProofTest AI API Contracts
 
-> **Status:** This document separates approved MVP behavior from the proposed HTTP contract. `MVP_DECISIONS.md` is authoritative. The health endpoint is implemented; analysis, history, authentication, and deletion endpoints are not implemented.
+> **Status:** This document separates approved MVP behavior from the proposed HTTP contract. `MVP_DECISIONS.md` is authoritative. The health endpoint and `GET /auth/login`, `GET /auth/callback`, and `GET /auth/csrf` are implemented. Analysis, history, deletion, and `POST /auth/logout` endpoints remain unimplemented.
 
 ## Conventions and approved behavior
 
 - Versioned API prefix: `/api/v1`. JSON uses UTF-8 and `snake_case`.
-- Every analysis/history operation requires an authenticated user, with ownership enforced by the backend. OIDC provider and session mechanics are unresolved; see **Authentication decisions** below.
+- Every analysis/history operation requires an authenticated user, with ownership enforced by the backend. Google OIDC login, callback, session issuance, and CSRF bootstrap are implemented; protected analysis/history routes and logout remain unimplemented. See **Approved authentication contract** below.
 - The initial source input is one text `.py` file. The request body limit is 320 KiB; source limits are 256 KiB and 10,000 lines. Result limits are 100 findings, 10 suggestions, and 256 KiB total response size, with bounded messages.
 - Analysis is synchronous. The aggregate AST-plus-Ruff wall-clock deadline is five seconds. The full API operation has a separate twenty-second deadline. The analysis engine currently has separate AST and Ruff timeout settings; integration must enforce the aggregate requirement.
 - Static findings are deterministic and retain rule/origin provenance. AI suggestions are separate, advisory output. AI assistance is opt-in, defaults to `false`, and static analysis remains available without Gemini.
@@ -191,20 +191,20 @@ Completed results follow the approved 30-day retention period. Failed-attempt me
 
 ## Approved authentication contract
 
-All six team members approved Google OIDC Authorization Code Flow with PKCE S256, identity mapping by issuer plus subject, and server-side browser sessions. `GET /auth/login` and `GET /auth/callback` are implemented. `GET /auth/csrf` and `POST /auth/logout` remain approved but unimplemented. The browser never receives Google access or ID tokens.
+All six team members approved Google OIDC Authorization Code Flow with PKCE S256, identity mapping by issuer plus subject, and server-side browser sessions. `GET /auth/login`, `GET /auth/callback`, and `GET /auth/csrf` are implemented. `POST /auth/logout` remains approved but unimplemented. The browser never receives Google access or ID tokens.
 
 | Endpoint | Approved behavior |
 | --- | --- |
 | `GET /auth/login` | Create a persisted Google OIDC authorization transaction and redirect with HTTP `302` to Google's authorization endpoint using state, nonce, PKCE S256, and `openid` scope. Set the transaction-specific `__Host-oidc_txn_<id>` browser-binding cookie only after URL construction succeeds. The cookie is Secure, HttpOnly, SameSite=Lax, Path `/`, host-only, and expires with the 10-minute transaction. Provider or database failure returns HTTP `503` with the standard safe error envelope. |
 | `GET /auth/callback` | Require exactly one valid state and the matching transaction-specific browser-binding cookie, then atomically consume the unexpired transaction before processing the authorization response. A Google authorization denial redirects to the fixed `{first_frontend_origin}/?auth=failed` destination without reflecting provider query values. Otherwise exchange the code and verify the ID token using the consumed transaction's PKCE verifier and nonce; resolve or create the user only by verified issuer plus subject; then issue a server-side session. Success redirects to `{first_frontend_origin}/`. Clear the transaction binding cookie after processing. Invalid, missing, expired, replayed, or mismatched transactions return HTTP `400`; exchange or ID-token verification failures return HTTP `502`; database failures return HTTP `503`. Error responses use only `error.code`, `error.message`, and `error.request_id` with fixed safe messages. Caller-provided redirect parameters are ignored. |
-| `GET /auth/csrf` | Require a valid authenticated session and return its HMAC-derived CSRF token. Must not create or extend a session. Return `Cache-Control: no-store, private`, `Pragma: no-cache`, and `Vary: Cookie`; allow only the configured frontend origin. |
+| `GET /auth/csrf` | Implemented. Require a valid session from the `__Host-pt_session` cookie and validate it without extending idle expiry. Return `200` with `{"csrf_token":"..."}` using the existing CSRF service. Match the `Origin` header exactly against the complete configured frontend-origin allowlist; missing, malformed, or unconfigured Origins return `403`. Missing, malformed, expired, or revoked sessions return `401`. Authentication/database runtime failures return `503` with a fixed safe message. Responses include `Cache-Control: no-store, private`, `Pragma: no-cache`, and `Vary: Cookie`. |
 | `POST /auth/logout` | Require the session-bound CSRF token and revoke the current session; clear its cookie. |
 
 The approved session token is 32 cryptographically random bytes; only its SHA-256 hash is stored. The implemented callback sets it in the `__Host-pt_session` cookie with Secure, HttpOnly, SameSite=Lax, host-only, and Path `/` attributes. The cookie expires at the session's 12-hour absolute lifetime; server-side session validation also enforces the approved 30-minute idle timeout. HMAC-derived CSRF tokens use a current key with previous-key overlap; if concurrent key rotation prevents safe validation/update, fail closed and require CSRF bootstrap/retry or reauthentication rather than accepting an unverifiable token. Same-origin deployment is preferred. No five-per-browser OIDC transaction limit applies; each transaction uses its own browser-binding cookie and expires after 10 minutes.
 
 The OIDC callback uses the configured fixed redirect URI and fixed post-login destination derived from the first configured frontend origin. It does not accept caller-provided user IDs or return URLs. Identity lookup/provisioning uses only `(issuer, subject)`; email matching and account merging are prohibited. Authentication failures use fixed safe messages and do not reveal provider, database, token, or exception details. HTTP error responses use the standard `{"error":{"code":"...","message":"...","request_id":"..."}}` shape.
 
-These choices do not approve GitHub authorization behavior. GitHub input remains disabled until its permission flow is decided. The login and callback behavior above describes the current implementation; it does not imply that CSRF bootstrap or logout has been implemented.
+These choices do not approve GitHub authorization behavior. GitHub input remains disabled until its permission flow is decided. The login, callback, and CSRF bootstrap behavior above describes the current implementation; it does not imply that logout or protected analysis/history routes have been implemented.
 
 ## Versioning and deadlines
 

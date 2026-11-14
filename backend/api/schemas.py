@@ -192,3 +192,9 @@ class APIErrorResponse(APIModel):
     """Standard safe error response envelope."""
 
     error: APIError
+
+
+class CSRFTokenResponse(APIModel):
+    """Authenticated CSRF bootstrap response."""
+
+    csrf_token: str = Field(min_length=1)

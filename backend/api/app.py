@@ -6,14 +6,23 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import AsyncIterator
+from uuid import uuid4
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session as ORMSession
 from sqlalchemy.orm import sessionmaker
 
 from backend.api.auth import router as auth_router
+from backend.api.dependencies import (
+    AuthenticationRuntimeUnavailable,
+    FrontendOriginNotAllowed,
+    SessionAuthenticationRequired,
+)
+from backend.api.middleware import RuntimeCORSMiddleware
+from backend.api.schemas import APIErrorResponse
 from backend.core.config import Settings, get_settings
 from backend.persistence.database import create_database_engine, create_session_factory
 from backend.persistence.identities import IdentityService
@@ -30,6 +39,7 @@ class AuthRuntime:
     database_engine: Engine
     session_factory: sessionmaker[ORMSession]
     frontend_origin: str
+    frontend_origins: tuple[str, ...]
     oidc_transactions: OIDCTransactionService
     google_oidc: GoogleOIDCProvider
     identities: IdentityService
@@ -47,6 +57,15 @@ def _create_provider(
     settings: Settings, transport: httpx.BaseTransport | None
 ) -> GoogleOIDCProvider:
     return GoogleOIDCProvider(settings, transport=transport)
+
+
+def _authentication_error_response(status_code: int, code: str, message: str) -> JSONResponse:
+    error = APIErrorResponse(error={"code": code, "message": message, "request_id": str(uuid4())})
+    response = JSONResponse(status_code=status_code, content=error.model_dump(mode="json"))
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Vary"] = "Cookie"
+    return response
 
 
 def create_app(
@@ -83,6 +102,7 @@ def create_app(
                 database_engine=engine,
                 session_factory=factory,
                 frontend_origin=runtime_settings.frontend_origins[0],
+                frontend_origins=runtime_settings.frontend_origins,
                 oidc_transactions=OIDCTransactionService(
                     factory, PKCEVerifierCipher(runtime_settings.pkce_encryption_keys)
                 ),
@@ -105,6 +125,40 @@ def create_app(
         title=settings.app_name if settings is not None else "ProofTest AI API",
         lifespan=lifespan,
     )
+
+    application.add_middleware(
+        RuntimeCORSMiddleware,
+        origins_provider=lambda: (
+            runtime.frontend_origins
+            if (runtime := getattr(application.state, "auth_runtime", None)) is not None
+            else ()
+        ),
+    )
+
+    @application.exception_handler(SessionAuthenticationRequired)
+    async def session_authentication_required_handler(
+        _request: Request, _exception: SessionAuthenticationRequired
+    ) -> JSONResponse:
+        return _authentication_error_response(401, "unauthenticated", "Authentication is required.")
+
+    @application.exception_handler(AuthenticationRuntimeUnavailable)
+    async def authentication_unavailable_handler(
+        _request: Request, _exception: AuthenticationRuntimeUnavailable
+    ) -> JSONResponse:
+        return _authentication_error_response(
+            503,
+            "authentication_unavailable",
+            "Authentication is temporarily unavailable.",
+        )
+
+    @application.exception_handler(FrontendOriginNotAllowed)
+    async def frontend_origin_not_allowed_handler(
+        _request: Request, _exception: FrontendOriginNotAllowed
+    ) -> JSONResponse:
+        return _authentication_error_response(
+            403, "origin_not_allowed", "Request origin is not allowed."
+        )
+
     application.include_router(auth_router)
 
     @application.get("/health")

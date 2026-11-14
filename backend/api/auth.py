@@ -1,14 +1,15 @@
-"""Authentication initiation routes."""
+"""Authentication routes."""
 
 from __future__ import annotations
 
 from uuid import uuid4
 
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from sqlalchemy.exc import SQLAlchemyError
 
-from backend.api.schemas import APIErrorResponse
+from backend.api.dependencies import get_csrf_bootstrap_token, require_frontend_origin
+from backend.api.schemas import APIErrorResponse, CSRFTokenResponse
 from backend.security.google_oidc import GoogleOIDCError
 from backend.security.oidc_transactions import (
     OIDCTransactionError,
@@ -210,3 +211,27 @@ def callback(request: Request) -> Response:
         samesite="lax",
     )
     return _clear_transaction_cookie(response, cookie_name)
+
+
+@router.get(
+    "/csrf",
+    response_model=CSRFTokenResponse,
+    responses={
+        status.HTTP_401_UNAUTHORIZED: {"model": APIErrorResponse},
+        status.HTTP_403_FORBIDDEN: {"model": APIErrorResponse},
+        status.HTTP_503_SERVICE_UNAVAILABLE: {"model": APIErrorResponse},
+    },
+)
+def csrf_bootstrap(
+    _origin: None = Depends(require_frontend_origin),
+    csrf_token: str = Depends(get_csrf_bootstrap_token),
+) -> Response:
+    """Return the current session-bound CSRF token without extending the session."""
+    response = JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content=CSRFTokenResponse(csrf_token=csrf_token).model_dump(mode="json"),
+    )
+    response.headers["Cache-Control"] = "no-store, private"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Vary"] = "Cookie"
+    return response
