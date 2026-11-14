@@ -20,6 +20,9 @@ class Settings:
     host: str = "127.0.0.1"
     port: int = 8000
     database_url: str | None = field(default=None, repr=False)
+    google_oidc_client_id: str | None = None
+    google_oidc_client_secret: str | None = field(default=None, repr=False)
+    google_oidc_redirect_uri: str | None = None
 
     @classmethod
     def from_environment(cls) -> Settings:
@@ -49,6 +52,9 @@ class Settings:
             host=host,
             port=port,
             database_url=os.getenv("DATABASE_URL"),
+            google_oidc_client_id=os.getenv("GOOGLE_OIDC_CLIENT_ID"),
+            google_oidc_client_secret=os.getenv("GOOGLE_OIDC_CLIENT_SECRET"),
+            google_oidc_redirect_uri=os.getenv("GOOGLE_OIDC_REDIRECT_URI"),
         )
 
 

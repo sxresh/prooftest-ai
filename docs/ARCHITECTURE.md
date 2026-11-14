@@ -1,6 +1,6 @@
 # ProofTest AI Architecture (Proposed)
 
-> **Status:** Architecture proposal aligned to the team-approved MVP in `MVP_DECISIONS.md`. The MVP scope, synchronous workflow, PostgreSQL history, authentication requirements, and no-execution boundary are approved. Provider/tool selections and details labeled **PROPOSED** are not team approvals. This document describes design, not implemented behavior.
+> **Status:** Architecture proposal aligned to the team-approved MVP in `MVP_DECISIONS.md`. The MVP scope, synchronous workflow, PostgreSQL history, authentication requirements, and no-execution boundary are approved. Google OIDC and its authorization-code/PKCE identity flow are approved; provider integration remains under implementation. Other details labeled **PROPOSED** are not team approvals. This document describes design, not implemented behavior.
 
 ## Goals and scope assumptions
 
@@ -19,7 +19,7 @@ flowchart LR
     API --> ANA[Static analysis: Python AST + Ruff]
     API --> AG[Bounded LangGraph workflows]
     API --> DB[(PostgreSQL)]
-    AUTH --> OIDC[Google OIDC provider (PROPOSED)]
+    AUTH --> OIDC[Google OIDC provider (approved; integration in progress)]
     AUTH --> DB
     GHAD --> GH[GitHub API]
     AG --> GEM[Gemini API]
@@ -43,7 +43,7 @@ The diagram shows conceptual calls, not a required deployment topology. Analysis
 | `persistence` | PostgreSQL user references, sessions, analyses, findings, suggestions, and migrations | Owns persistence details; modules use explicit interfaces; no `projects` table in the MVP |
 | `security` | OIDC callback/session validation, CSRF, principal checks, ownership, secret handling | Enforced on the backend for every protected operation |
 
-**PROPOSED persistence tooling:** synchronous SQLAlchemy 2.x, psycopg 3, and Alembic. **PROPOSED identity flow:** Google OIDC using authorization code flow with `state`, `nonce`, and PKCE, followed by a random opaque application session ID in a `Secure; HttpOnly; SameSite=Lax` cookie. Store only a session-ID hash and lifecycle metadata in PostgreSQL; use session-bound CSRF protection. Google as the provider and these implementation choices are not selected or approved.
+**Persistence tooling:** synchronous SQLAlchemy 2.x, psycopg 3, and Alembic are implemented. **Approved identity design:** Google OIDC Authorization Code Flow with `state`, `nonce`, and PKCE; identities map by canonical issuer plus subject. The approved browser-session design uses a random opaque application session ID in a `Secure; HttpOnly; SameSite=Lax` cookie, stores only a session-ID hash and lifecycle metadata in PostgreSQL, and uses session-bound CSRF protection. Provider adapter and route implementation are milestone work; Google is not an unresolved provider selection.
 
 These are logical boundaries, not a mandate to create a package for every row before it has real code. Avoid circular imports, direct access to another module's private internals, an extra service layer without a use case, and distributed infrastructure without demonstrated need.
 
@@ -61,4 +61,4 @@ The MVP uses a direct synchronous modular workflow. Queues, caches, microservice
 
 ## Approval and unresolved decisions
 
-The MVP scope and architecture baseline are approved by all six members in `MVP_DECISIONS.md`; do not reopen those decisions here. **PROPOSED / unresolved implementation choices:** Google OIDC provider and session configuration; SQLAlchemy/psycopg/Alembic selection; API error/field mappings and pagination details; aggregate-deadline implementation; Python dependency manager/manifest; GitHub read-only authorization before enabling GitHub input; AWS service topology, observability, and operational controls. Docker execution remains excluded from the MVP.
+The MVP scope and architecture baseline are approved by all six members in `MVP_DECISIONS.md`; do not reopen those decisions here. Google OIDC, issuer-plus-subject identity, and the session design are approved; provider integration, routes, and environment-specific configuration are implementation work. SQLAlchemy/psycopg/Alembic and the API contract have been selected and implemented. Remaining technical work includes GitHub read-only authorization before enabling GitHub input, AWS service topology, observability, and operational controls. Docker execution remains excluded from the MVP.

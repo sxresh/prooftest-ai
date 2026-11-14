@@ -5,7 +5,7 @@
 ## Planning assumptions and governance
 
 - The schedule is 24 consecutive development weeks for six student developers contributing part-time. It prioritizes one vertical slice: authenticated single-file Python analysis, durable result history, optional Gemini advice, read-only GitHub file input, and an MVP demonstration. If the team has materially less than roughly 6–8 focused hours per person per week, preserve the order and extend the calendar rather than skipping security or review gates.
-- Architecture is a single React/TypeScript frontend, a FastAPI/Python modular monolith, and PostgreSQL. Use only the approved stack. In Week 1, resolve technical selections still open in `MVP_DECISIONS.md` (identity provider, GitHub authorization, migrations, frontend test tooling, Gemini model, AWS services) with affected owners. Do not adopt a new technology until the team approves it.
+- Architecture is a single React/TypeScript frontend, a FastAPI/Python modular monolith, and PostgreSQL. Use only the approved stack. Google OIDC is approved; Week 1 resolves remaining technical and operational choices (GitHub authorization, frontend test tooling, Gemini model, AWS services) with affected owners. Do not adopt a new technology until the team approves it.
 - Approved MVP behavior governs this plan: synchronous analysis; one `.py` file per request; AST/Ruff findings are deterministic; Gemini is opt-in and advisory; results are persisted without raw source for 30 days; authentication/ownership checks are mandatory; GitHub access is read-only; Docker execution is excluded.
 - Every code or documentation change uses a short-lived branch from `main` and a focused pull request. Every PR needs at least one reviewer who did not author it; cross-boundary changes also need the affected primary owner(s). Required CI checks must pass before merge. No direct commits or force-pushes to `main`.
 - **Interface gate:** Before parallel implementation, the responsible owners agree on the request/response types, finding/suggestion provenance, persistence fields, and error behavior in a contract PR. Consumers branch from the merged contract. A proposed change to a shared contract is discussed with affected owners first, updated in the contract, reviewed, and merged before dependent code. Do not maintain private competing interface drafts.
@@ -29,7 +29,7 @@ These assignments preserve the placeholders in `AGENTS.md` and `TEAM_ROLES.md`; 
 ### Week 1 — Implementation kickoff and technical prerequisites
 
 - **Primary:** Member 2. **Backup:** Member 6. All six attend the scope and risk review.
-- **Tasks:** Translate approved MVP decisions into a dependency checklist without changing them. Assign owners and due dates for the remaining technical choices: managed OIDC provider/session configuration, GitHub read-only authorization mechanism, PostgreSQL migration approach, React-compatible test tooling, Gemini model and current rate card, and AWS service shortlist/cost/rollback plan. Confirm that GitHub input is included in this 24-week target, but may not block the text-source vertical slice.
+- **Tasks:** Translate approved MVP decisions into a dependency checklist without changing them. Assign owners and due dates for remaining technical/operational choices: Google OIDC environment configuration and provider integration, GitHub read-only authorization mechanism, React-compatible test tooling, Gemini model and current rate card, and AWS service shortlist/cost/rollback plan. Confirm that GitHub input is included in this 24-week target, but may not block the text-source vertical slice.
 - **Dependencies:** All-six-approved `MVP_DECISIONS.md`.
 - **Deliverables:** Technical decision log, named task owners/backups, risk register, and fixed MVP exclusions.
 - **Acceptance:** Every unresolved choice has an owner and target week; all six confirm no proposed change to the approved scope, 30-day retention, synchronous processing, opt-in AI, provisional limits, or no-execution rule.
@@ -38,7 +38,7 @@ These assignments preserve the placeholders in `AGENTS.md` and `TEAM_ROLES.md`; 
 
 - **Primary:** Member 2. **Backup:** Member 1.
 - **Tasks:** Turn the proposed API into an implementation contract: synchronous `POST /api/v1/analyses` returning `201`, owner-filtered list/retrieve/delete behavior, request and response schemas, error envelope, finding provenance, suggestion fields, and AI failure fallback. Reconcile the API with approved 30-day PostgreSQL history; add the approved history-list behavior to the contract before coding. Decide the status/error representation and pagination needed for that bounded history.
-- **Dependencies:** Week 1 identity and design choices; API, database, and MVP decision docs.
+- **Dependencies:** Approved identity design and Week 1 implementation/configuration planning; API, database, and MVP decision docs.
 - **Deliverables:** Reviewed API/data-contract PR and a shared typed-schema agreement for frontend and backend work.
 - **Acceptance:** Frontend, backend, analysis, and QA owners approve one request/response example for text input, GitHub input, static findings, AI suggestions, and each expected error; no conflicting interface draft remains.
 
@@ -46,7 +46,7 @@ These assignments preserve the placeholders in `AGENTS.md` and `TEAM_ROLES.md`; 
 
 - **Primary:** Member 6. **Backup:** Member 2.
 - **Tasks:** Agree on the existing `backend/`, `frontend/`, `tests/`, `docs/`, and `scripts/` conventions. Select approved dependency versions, backend Ruff/Pytest commands, frontend type-check/lint/test commands, migration mechanism, and non-secret configuration variable names. Establish branch/PR template guidance in documentation only where useful; avoid placeholder packages and speculative infrastructure.
-- **Dependencies:** Week 1 tool/provider selections; Week 2 contracts.
+- **Dependencies:** Week 1 tooling and integration selections; Week 2 contracts.
 - **Deliverables:** Reviewed setup/configuration documentation and reproducible local-check command list.
 - **Acceptance:** Each member can follow the documented setup plan; each selected tool/version has an owner and rationale; no secret value or unapproved service is introduced.
 
@@ -72,8 +72,8 @@ These assignments preserve the placeholders in `AGENTS.md` and `TEAM_ROLES.md`; 
 ### Week 6 — Authentication and ownership boundary
 
 - **Primary:** Member 2. **Backup:** Member 6.
-- **Tasks:** Integrate the approved managed OIDC identity provider and browser session protections. Establish a backend principal dependency, CSRF protection if cookie sessions are selected, secure cookie settings, strict CORS, and owner-scoped repository/service methods. Keep GitHub authorization separate from sign-in.
-- **Dependencies:** Week 1 provider decision and Week 5 user identity mapping.
+- **Tasks:** Integrate the approved Google OIDC identity flow and browser session protections. Establish a backend principal dependency, approved CSRF protection, secure cookie settings, strict CORS, and owner-scoped repository/service methods. Keep GitHub authorization separate from sign-in.
+- **Dependencies:** Approved Google OIDC design, environment configuration, and Week 5 user identity mapping.
 - **Deliverables:** Authentication boundary for protected analysis/history routes and security configuration documentation.
 - **Acceptance:** Unauthenticated requests receive `401`; cross-user access to a seeded analysis is denied without disclosing its existence; session/CSRF/CORS tests pass; credentials are not exposed to the frontend bundle or logs.
 
@@ -288,7 +288,7 @@ These assignments preserve the placeholders in `AGENTS.md` and `TEAM_ROLES.md`; 
 
 ## First development tasks
 
-1. **Member 2 with Member 6 as backup:** Convene the Week 1 technical-prerequisite review; assign owners/dates for identity, GitHub authorization, migration method, frontend test tooling, Gemini model/rates, and AWS service/cost plan.
+1. **Member 2 with Member 6 as backup:** Convene the Week 1 technical-prerequisite review; assign owners/dates for Google OIDC configuration/integration, GitHub authorization, frontend test tooling, Gemini model/rates, and AWS service/cost plan.
 2. **Member 2 with Member 1 as backup:** Draft the Week 2 API/schema contract from `MVP_DECISIONS.md`, including the owner-filtered history list endpoint, synchronous `201` response, source-vs-AI provenance, error cases, and retention behavior.
 3. **Member 6 with Member 5 as backup:** Prepare the CI/branch-protection checklist and exact commands after Week 3 tool choices; do not expose secrets to PRs.
 4. **All six:** Confirm the approved scope and no-execution boundary remain unchanged; surface blockers before feature branches begin.

@@ -207,7 +207,7 @@ Merges to `main` may build a deployable artifact. Do not automatically deploy or
 
 **Trade-offs:** GitHub source support and analysis history are conditional decisions and may be removed from the first acceptance target if they delay a safe vertical slice. Criteria require implementation and tests, which are explicitly not part of this proposal task.
 
-**Dependencies:** All-six approval of conditional capabilities; finalize API response shape, identity provider, frontend test tooling, and CI checks.
+**Dependencies:** All-six approval of conditional capabilities; finalize API response shape, Google OIDC environment configuration and integration, frontend test tooling, and CI checks.
 
 **Approval status:** APPROVED
 

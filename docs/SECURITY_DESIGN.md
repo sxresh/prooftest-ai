@@ -1,6 +1,6 @@
 # ProofTest AI Security Design (Proposed)
 
-> **Status:** The six-member team approved the Milestone 4D authentication and session design recorded in `MVP_DECISIONS.md`. The details below describe approved design requirements; runtime behavior remains unimplemented. The requirements in `AGENTS.md` remain controlling.
+> **Status:** The six-member team approved the Milestone 4D authentication and session design recorded in `MVP_DECISIONS.md`. The Google OIDC provider adapter and OIDC transaction service are implemented. Authentication routes, user provisioning, session issuance, and application integration remain unimplemented. The requirements in `AGENTS.md` remain controlling.
 
 ## Security goals and boundaries
 
@@ -59,4 +59,4 @@ Never execute untrusted code in the FastAPI process, developer host, CI runner h
 
 ## Decisions and implementation prerequisites
 
-Google OIDC, session lifecycle, CSRF behavior, and OIDC transaction design are approved by all six members but not implemented. GitHub permission flow before GitHub input is enabled; AWS secret store/workload identity; operational rate-limit implementation; backup deletion timing; logging/monitoring; and incident response remain unresolved. Docker execution remains outside the approved MVP and requires a separate future scope decision.
+The Google OIDC provider adapter (metadata discovery, authorization-code exchange, and ID-token validation) and OIDC transaction service are implemented. Authentication routes, user provisioning, session issuance, and application integration remain unimplemented; session and CSRF primitives are not yet wired into those routes. The approved identity, session, CSRF, and transaction decisions remain in force. GitHub permission flow before GitHub input is enabled; AWS secret store/workload identity; operational rate-limit implementation; backup deletion timing; logging/monitoring; and incident response remain unresolved. Docker execution remains outside the approved MVP and requires a separate future scope decision.
