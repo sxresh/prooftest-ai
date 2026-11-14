@@ -13,6 +13,7 @@ from sqlalchemy import Engine
 from sqlalchemy.orm import Session as ORMSession
 from sqlalchemy.orm import sessionmaker
 
+from backend.api.auth import router as auth_router
 from backend.core.config import Settings, get_settings
 from backend.persistence.database import create_database_engine, create_session_factory
 from backend.security.google_oidc import GoogleOIDCProvider
@@ -99,6 +100,7 @@ def create_app(
         title=settings.app_name if settings is not None else "ProofTest AI API",
         lifespan=lifespan,
     )
+    application.include_router(auth_router)
 
     @application.get("/health")
     def health() -> dict[str, str]:
