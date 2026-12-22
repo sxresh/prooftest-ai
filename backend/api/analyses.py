@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from datetime import UTC, datetime
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Request
@@ -53,6 +54,114 @@ ANALYSIS_PATH = "/api/v1/analyses"
 MAX_REQUEST_BODY_BYTES = 320 * 1024
 API_OPERATION_TIMEOUT_SECONDS = 20.0
 router = APIRouter(prefix="/api/v1/analyses", tags=["analyses"])
+logger = logging.getLogger(__name__)
+
+DiagnosticStage = Literal[
+    "api_operation_deadline",
+    "csrf_verification",
+    "analysis_admission",
+    "analysis_preparation",
+    "analysis_execution",
+    "analysis_persistence",
+    "failed_attempt_finalization",
+]
+
+_VALIDATION_MODEL_NAMES = frozenset(
+    {
+        "AnalysisRequest",
+        "AnalysisSourceRequest",
+        "FindingResponse",
+        "SuggestionResponse",
+        "AIAssistanceResponse",
+        "AnalysisResponse",
+    }
+)
+_VALIDATION_FIELD_NAMES = frozenset(
+    {
+        "kind",
+        "filename",
+        "source_text",
+        "source",
+        "include_ai_explanation",
+        "finding_id",
+        "category",
+        "rule_id",
+        "origin",
+        "title",
+        "message",
+        "severity",
+        "file_path",
+        "line_start",
+        "line_end",
+        "column_start",
+        "source_location",
+        "request_id",
+        "analysis_id",
+        "status",
+        "created_at",
+        "completed_at",
+        "ruff_status",
+        "ruff_message",
+        "findings_truncated",
+        "findings",
+        "suggestions",
+        "suggestion_id",
+        "text",
+        "advisory",
+        "model_identifier",
+        "ai_assistance",
+        "code",
+    }
+)
+_VALIDATION_ERROR_TYPES = frozenset(
+    {
+        "greater_than",
+        "literal_error",
+        "missing",
+        "string_too_long",
+        "string_too_short",
+        "too_long",
+        "type_error",
+        "value_error",
+    }
+)
+
+
+def _diagnose_503(
+    stage: DiagnosticStage, exception_class: str, request_id: str | None = None
+) -> None:
+    """Emit only fixed diagnostic metadata; never include exception details."""
+    logger.warning(
+        "analysis_503 event=analysis_unavailable request_id=%s exception_class=%s stage=%s",
+        request_id or "unavailable",
+        exception_class,
+        stage,
+    )
+
+
+def _diagnose_validation_error(error: ValidationError, request_id: str | None) -> None:
+    """Log only allowlisted Pydantic metadata, excluding inputs, context, and messages."""
+    model_name = error.title if error.title in _VALIDATION_MODEL_NAMES else "UnknownModel"
+    for detail in error.errors(include_url=False, include_context=False, include_input=False):
+        location_parts: list[str] = []
+        for part in detail["loc"]:
+            if type(part) is int and part >= 0:
+                location_parts.append(str(part))
+            elif isinstance(part, str) and part in _VALIDATION_FIELD_NAMES:
+                location_parts.append(part)
+            else:
+                location_parts.append("unknown")
+        location = ".".join(location_parts) if location_parts else "$model"
+        error_type = detail["type"] if detail["type"] in _VALIDATION_ERROR_TYPES else "other"
+        logger.warning(
+            "analysis_validation_failure event=analysis_validation_failure "
+            "request_id=%s model_class=%s loc=%s validation_error_type=%s "
+            "stage=analysis_persistence",
+            request_id or "unavailable",
+            model_name,
+            location,
+            error_type,
+        )
 
 
 class RequestBodyTooLarge(Exception):
@@ -97,9 +206,11 @@ class AnalysisFinalizationGate:
             return True
 
 
-def _error_response(status_code: int, code: str, message: str) -> JSONResponse:
+def _error_response(
+    status_code: int, code: str, message: str, *, request_id: str | None = None
+) -> JSONResponse:
     error = APIErrorResponse(
-        error={"code": code, "message": message, "request_id": f"req_{uuid4()}"}
+        error={"code": code, "message": message, "request_id": request_id or f"req_{uuid4()}"}
     )
     return JSONResponse(status_code=status_code, content=error.model_dump(mode="json"))
 
@@ -181,8 +292,13 @@ class AnalysisBodyLimitMiddleware:
         await app_task
 
     async def _unavailable(self, scope: Scope, receive: Receive, send: Send) -> None:
+        request_id = f"req_{uuid4()}"
+        _diagnose_503("api_operation_deadline", "TimeoutError", request_id)
         response = _error_response(
-            503, "analysis_unavailable", "Analysis is temporarily unavailable."
+            503,
+            "analysis_unavailable",
+            "Analysis is temporarily unavailable.",
+            request_id=request_id,
         )
         await response(scope, receive, send)
 
@@ -199,8 +315,25 @@ class AnalysisBodyLimitMiddleware:
 async def create_analysis(
     request: Request,
     principal: AuthenticatedPrincipal = Depends(get_authenticated_principal),
+    _origin: None = Depends(require_frontend_origin),
 ) -> AnalysisResponse | JSONResponse:
-    """Admit and count the request before reading or validating its body."""
+    """Verify browser request security before admitting or counting the analysis."""
+    raw_session_token = request.cookies.get(SESSION_COOKIE_NAME, "")
+    csrf_token = request.headers.get("x-csrf-token", "")
+    try:
+        verification = request.app.state.auth_runtime.csrf.verify(raw_session_token, csrf_token)
+    except Exception as error:
+        request_id = f"req_{uuid4()}"
+        _diagnose_503("csrf_verification", type(error).__name__, request_id)
+        return _error_response(
+            503,
+            "analysis_unavailable",
+            "Analysis is temporarily unavailable.",
+            request_id=request_id,
+        )
+    if not verification.valid:
+        return _error_response(403, "csrf_invalid", "CSRF validation failed.")
+
     deadline = getattr(
         request.state,
         "analysis_deadline",
@@ -214,15 +347,29 @@ async def create_analysis(
     analysis_completed = False
     source_name: str | None = None
     failure_code = "analysis_unavailable"
+    current_stage: DiagnosticStage = "analysis_admission"
     finalization_gate: AnalysisFinalizationGate = getattr(
         request.state,
         "analysis_finalization_gate",
         AnalysisFinalizationGate(deadline),
     )
 
-    async def failed_response(status_code: int, code: str, message: str) -> JSONResponse:
+    async def failed_response(
+        status_code: int,
+        code: str,
+        message: str,
+        *,
+        diagnostic_stage: DiagnosticStage = "api_operation_deadline",
+        diagnostic_exception_class: str = "TimeoutError",
+        validation_error: ValidationError | None = None,
+    ) -> JSONResponse:
         nonlocal attempt_finalized, failure_code
         failure_code = code
+        request_id = f"req_{uuid4()}" if status_code == 503 else None
+        if status_code == 503:
+            _diagnose_503(diagnostic_stage, diagnostic_exception_class, request_id)
+            if validation_error is not None:
+                _diagnose_validation_error(validation_error, request_id)
         if attempt_confirmed and not attempt_finalized:
             try:
                 await asyncio.to_thread(
@@ -233,11 +380,16 @@ async def create_analysis(
                     source_name=source_name,
                 )
                 attempt_finalized = True
-            except Exception:
+            except Exception as error:
+                request_id = request_id or f"req_{uuid4()}"
+                _diagnose_503("failed_attempt_finalization", type(error).__name__, request_id)
                 return _error_response(
-                    503, "analysis_unavailable", "Analysis is temporarily unavailable."
+                    503,
+                    "analysis_unavailable",
+                    "Analysis is temporarily unavailable.",
+                    request_id=request_id,
                 )
-        return _error_response(status_code, code, message)
+        return _error_response(status_code, code, message, request_id=request_id)
 
     try:
         admission_started = True
@@ -258,7 +410,10 @@ async def create_analysis(
 
         if time.monotonic() >= deadline:
             return await failed_response(
-                503, "analysis_unavailable", "Analysis is temporarily unavailable."
+                503,
+                "analysis_unavailable",
+                "Analysis is temporarily unavailable.",
+                diagnostic_stage=current_stage,
             )
         if (
             request.headers.get("content-type", "").split(";", 1)[0].strip().casefold()
@@ -289,9 +444,13 @@ async def create_analysis(
         except ValidationError:
             return await failed_response(422, "invalid_input", "The request is invalid.")
 
+        current_stage = "analysis_preparation"
         if time.monotonic() >= deadline:
             return await failed_response(
-                503, "analysis_unavailable", "Analysis is temporarily unavailable."
+                503,
+                "analysis_unavailable",
+                "Analysis is temporarily unavailable.",
+                diagnostic_stage=current_stage,
             )
         source_name = analysis_request.source.filename
         if not await asyncio.to_thread(
@@ -304,9 +463,13 @@ async def create_analysis(
             raise AnalysisClaimUnavailable
         if time.monotonic() >= deadline:
             return await failed_response(
-                503, "analysis_unavailable", "Analysis is temporarily unavailable."
+                503,
+                "analysis_unavailable",
+                "Analysis is temporarily unavailable.",
+                diagnostic_stage=current_stage,
             )
 
+        current_stage = "analysis_execution"
         result = await asyncio.to_thread(
             analyze_source,
             analysis_request.source.source_text,
@@ -314,12 +477,20 @@ async def create_analysis(
         )
         if time.monotonic() >= deadline:
             return await failed_response(
-                503, "analysis_unavailable", "Analysis is temporarily unavailable."
+                503,
+                "analysis_unavailable",
+                "Analysis is temporarily unavailable.",
+                diagnostic_stage=current_stage,
             )
         if not finalization_gate.enter_finalization():
             return await failed_response(
-                503, "analysis_unavailable", "Analysis is temporarily unavailable."
+                503,
+                "analysis_unavailable",
+                "Analysis is temporarily unavailable.",
+                diagnostic_stage="analysis_persistence",
             )
+
+        current_stage = "analysis_persistence"
 
         def build_response(analysis: Analysis, finding_records: list[Finding]) -> AnalysisResponse:
             findings = [
@@ -383,6 +554,15 @@ async def create_analysis(
         )
     except AnalysisInputError:
         return await failed_response(422, "invalid_input", "The request is invalid.")
+    except ValidationError as error:
+        return await failed_response(
+            503,
+            "analysis_unavailable",
+            "Analysis is temporarily unavailable.",
+            diagnostic_stage="analysis_persistence",
+            diagnostic_exception_class=type(error).__name__,
+            validation_error=error,
+        )
     # A lost connection during COMMIT can leave its outcome unknown to this process.
     # The response stays generic; callers may need to retry/reconcile if the DB committed.
     except (
@@ -390,13 +570,21 @@ async def create_analysis(
         AnalysisClaimUnavailable,
         AnalysisOperationExpired,
         SQLAlchemyError,
-    ):
+    ) as error:
         return await failed_response(
-            503, "analysis_unavailable", "Analysis is temporarily unavailable."
+            503,
+            "analysis_unavailable",
+            "Analysis is temporarily unavailable.",
+            diagnostic_stage=current_stage,
+            diagnostic_exception_class=type(error).__name__,
         )
-    except Exception:
+    except Exception as error:
         return await failed_response(
-            503, "analysis_unavailable", "Analysis is temporarily unavailable."
+            503,
+            "analysis_unavailable",
+            "Analysis is temporarily unavailable.",
+            diagnostic_stage="analysis_persistence",
+            diagnostic_exception_class=type(error).__name__,
         )
     finally:
         if admission_started and not analysis_completed and not attempt_finalized and attempt_id:
@@ -408,18 +596,18 @@ async def create_analysis(
                     failure_code,
                     source_name=source_name,
                 )
-            except Exception:
+            except Exception as error:
                 # The 20-second lease remains the bounded recovery path if storage fails.
-                pass
+                _diagnose_503("failed_attempt_finalization", type(error).__name__)
 
 
 def _utc_timestamp(value: datetime | None) -> datetime:
-    """Normalize SQLite's naive UTC datetimes for the strict public response schema."""
+    """Normalize database timestamps to UTC for the strict public response schema."""
     if value is None:
         raise AnalysisClaimUnavailable
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
-    return value
+    return value.astimezone(UTC)
 
 
 def _analysis_uuid(value: str) -> UUID | None:

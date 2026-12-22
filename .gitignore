@@ -6,3 +6,31 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
+.venv/
+venv/
+build/
+dist/
+
+# Python environments
+.venv*/
+venv*/
+
+# Node dependencies
+node_modules/
+
+# Test and coverage artifacts
+.coverage
+.coverage.*
+htmlcov/
+playwright-report/
+test-results/
+
+# Temporary diagnostics
+pdf-diagnostic-temp/
+
+# Local review files - never commit
+$null
+final-correction-review.txt
+milestone1-review.txt
+milestone2-review.txt
+milestone3-review.txt

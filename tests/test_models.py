@@ -41,6 +41,14 @@ OIDC_MIGRATION_PATH = (
     / "versions"
     / "20261112_0002_oidc_login_transactions.py"
 )
+AUTH_RETENTION_MIGRATION_PATH = (
+    Path(__file__).parents[1]
+    / "backend"
+    / "persistence"
+    / "migrations"
+    / "versions"
+    / "20261221_0003_auth_retention_indexes.py"
+)
 
 
 @pytest.fixture
@@ -407,6 +415,7 @@ def test_ai_usage_state_requires_matching_timestamps(engine) -> None:
 def test_migration_revision_matches_model_tables_and_constraints() -> None:
     source = MIGRATION_PATH.read_text(encoding="utf-8")
     oidc_source = OIDC_MIGRATION_PATH.read_text(encoding="utf-8")
+    auth_retention_source = AUTH_RETENTION_MIGRATION_PATH.read_text(encoding="utf-8")
     migration_tree = ast.parse(source)
     created_tables = {
         node.args[0].value
@@ -453,3 +462,10 @@ def test_migration_revision_matches_model_tables_and_constraints() -> None:
     assert 'revision = "20261112_0002"' in oidc_source
     assert 'down_revision = "20261112_0001"' in oidc_source
     assert set(Base.metadata.tables) - created_tables == {"oidc_login_transactions"}
+    session_indexes = {index.name for index in Session.__table__.indexes}
+    assert {"ix_sessions_expires_at", "ix_sessions_revoked_at"} <= session_indexes
+    assert 'revision = "20261221_0003"' in auth_retention_source
+    assert 'down_revision = "20261112_0002"' in auth_retention_source
+    assert '"ix_sessions_expires_at"' in auth_retention_source
+    assert '"ix_sessions_revoked_at"' in auth_retention_source
+    assert 'postgresql_where=sa.text("revoked_at IS NOT NULL")' in auth_retention_source

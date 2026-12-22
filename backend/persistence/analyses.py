@@ -20,7 +20,12 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from backend.analysis_engine import AnalysisResult
 from backend.persistence.database import session_scope
-from backend.persistence.models import Analysis, Finding, Suggestion, User
+from backend.persistence.models import AIUsageCall, Analysis, Finding, Suggestion, User
+from backend.persistence.retention import (
+    DEFAULT_RETENTION_CLEANUP_BATCH_SIZE,
+    require_postgresql_retention_cleanup,
+    validate_retention_cleanup_batch_size,
+)
 
 T = TypeVar("T")
 PROCESSING_LEASE_SECONDS = 20
@@ -388,6 +393,59 @@ class AnalysisRepository:
                     Analysis.status == "processing",
                 )
             )
+
+    def delete_expired_analyses(
+        self, batch_size: int = DEFAULT_RETENTION_CLEANUP_BATCH_SIZE
+    ) -> int:
+        """Delete one bounded batch of expired terminal analyses across all owners.
+
+        PostgreSQL row locks with SKIP LOCKED allow concurrent cleanup workers and
+        user-initiated deletion to proceed without selecting the same parent rows.
+        Findings and suggestions are removed by their existing foreign-key cascades;
+        linked AI usage rows are retained and detached by ON DELETE SET NULL.
+        """
+        validate_retention_cleanup_batch_size(batch_size)
+        with session_scope(self._factory) as db:
+            require_postgresql_retention_cleanup(db)
+            expired_ids = (
+                select(Analysis.id)
+                .where(
+                    Analysis.status.in_(("completed", "failed")),
+                    Analysis.retention_expires_at <= func.current_timestamp(),
+                )
+                .order_by(Analysis.retention_expires_at, Analysis.id)
+                .limit(batch_size)
+                .with_for_update(skip_locked=True)
+                .cte("expired_analysis_batch")
+            )
+            result = db.execute(
+                delete(Analysis)
+                .where(Analysis.id.in_(select(expired_ids.c.id)))
+                .execution_options(synchronize_session=False)
+            )
+            return max(result.rowcount or 0, 0)
+
+    def delete_expired_ai_usage_calls(
+        self, batch_size: int = DEFAULT_RETENTION_CLEANUP_BATCH_SIZE
+    ) -> int:
+        """Delete one bounded batch of ledger rows after their own expiry deadline."""
+        validate_retention_cleanup_batch_size(batch_size)
+        with session_scope(self._factory) as db:
+            require_postgresql_retention_cleanup(db)
+            expired_ids = (
+                select(AIUsageCall.id)
+                .where(AIUsageCall.retention_expires_at <= func.current_timestamp())
+                .order_by(AIUsageCall.retention_expires_at, AIUsageCall.id)
+                .limit(batch_size)
+                .with_for_update(skip_locked=True)
+                .cte("expired_ai_usage_batch")
+            )
+            result = db.execute(
+                delete(AIUsageCall)
+                .where(AIUsageCall.id.in_(select(expired_ids.c.id)))
+                .execution_options(synchronize_session=False)
+            )
+            return max(result.rowcount or 0, 0)
 
     def list_completed(
         self,

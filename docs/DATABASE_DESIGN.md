@@ -1,6 +1,6 @@
 # ProofTest AI MVP Database Design
 
-> **Status:** The six-member team has approved this Milestone 3 database design. SQLAlchemy models and initial Alembic revision `20261112_0001` implement its schema. The project checkpoint reports that the migration was applied to `prooftest_db` and all seven expected tables were verified (the six application tables plus Alembic's version table). This documentation update does not connect to or independently verify PostgreSQL. Runtime authentication, quota enforcement, reservation coordination, retention cleanup, and stale-attempt recovery remain unimplemented.
+> **Status:** The six-member team has approved this Milestone 3 database design. SQLAlchemy models and initial Alembic revision `20261112_0001` implement its schema. The project checkpoint reports that the migration was applied to `prooftest_db` and all seven expected tables were verified (the six application tables plus Alembic's version table). This documentation update does not connect to or independently verify PostgreSQL. The app lifespan now invokes the explicit bounded repository cleanup methods periodically while an application process is running; deployment-level scheduling guarantees and backup retention remain unresolved.
 
 ## Scope and data rules
 
@@ -37,7 +37,7 @@ Unique constraint: `(oidc_issuer, oidc_subject)`. Store only the identity refere
 | `expires_at` | `TIMESTAMPTZ` | Not null; must be later than `created_at` |
 | `revoked_at` | `TIMESTAMPTZ` | Nullable; set when revoked |
 
-Index: `(user_id, expires_at)`. No fixed session lifetime is encoded in the schema. Session issuance, cookie flags, CSRF validation, revocation, and expired-session cleanup require runtime authentication work.
+Indexes: `(user_id, expires_at)`, standalone `expires_at`, and a partial index for non-null `revoked_at`. No fixed session lifetime is encoded in the schema. Session issuance, cookie flags, CSRF validation, revocation, and cleanup eligibility are runtime behavior.
 
 ### `oidc_login_transactions` — additive revision `20261112_0002`
 
@@ -179,15 +179,16 @@ erDiagram
 - Completed analysis results and their findings/suggestions use the approved 30-day retention period.
 - Failed-attempt metadata is retained for 24 hours. Store only owner, timestamps, safe source metadata if available, status, and a stable error code; never retain request source text.
 - Processing attempts carry `lease_expires_at` under the separate 20-second overall request ceiling. On a later request, stale processing rows are recovered transactionally as failed attempts with 24-hour retention; completion is conditional on the row still being processing with a valid lease.
-- Gemini aggregate ledger entries remain through month close plus 30 days for reconciliation, with the approved maximum of 62 days from the first day of a 31-day month. `retention_expires_at` stores the target expiry; cleanup is not implemented.
-- Sessions are valid until their `expires_at` or revocation; no additional session lifetime or grace period is introduced here. Expiry cleanup is not implemented.
-- The schema stores expiry timestamps and indexes them; it does not run a cleanup job or enforce the duration arithmetic itself.
+- Gemini aggregate ledger entries remain through month close plus 30 days for reconciliation, with the approved maximum of 62 days from the first day of a 31-day month. `retention_expires_at` stores the target expiry; the app lifespan periodically invokes bounded repository cleanup after this deadline. Cleanup runs only while an application process is alive.
+- Sessions are rejected after `expires_at` or revocation. The lifespan cleanup removes expired or revoked session rows in bounded batches; it does not change session validity or duration.
+- OIDC transactions have a 10-minute validity period and are single-use. The lifespan cleanup removes consumed or expired transaction rows in bounded batches.
+- The schema stores expiry timestamps and indexes them. Repository cleanup is bounded and invoked by a FastAPI lifespan loop with a configurable interval; the schema does not schedule cleanup or enforce duration arithmetic itself.
 
 ## Implemented schema vs. pending runtime behavior
 
-**Implemented in this milestone:** SQLAlchemy 2.x table mappings; the six original application tables, columns, PostgreSQL-compatible UUID/timezone types, foreign keys, cascades, checks, unique constraints and indexes described above; Alembic revision `20261112_0001`; and a session context manager that commits on success, rolls back exceptions, and always closes the session. The project checkpoint reports `20261112_0001` applied and seven expected tables verified at that checkpoint. Revision `20261112_0002` adds the OIDC transaction table and is applied only when the separate migration verification is completed.
+**Implemented in this milestone:** SQLAlchemy 2.x table mappings; the application tables, columns, PostgreSQL-compatible UUID/timezone types, foreign keys, cascades, checks, unique constraints and indexes described above; and a session context manager that commits on success, rolls back exceptions, and always closes the session. Revision `20261112_0002` adds the OIDC transaction table. Revision `20261221_0003` adds session retention indexes. Neither migration was applied or verified as part of this code change; apply through the approved migration process before relying on the new indexes or running the updated PostgreSQL retention tests.
 
-**Not implemented:** OIDC login/callback, transaction creation/atomic consumption service, session issuance/expiry enforcement, cookie/CSRF endpoints and enforcement; retention cleanup; atomic advisory-lock Gemini reservation enforcement; provider pricing/model configuration; Gemini calls; usage reconciliation; or account deletion workflow. The schema supports these features but does not itself enforce them. Do not claim these runtime protections until their code and tests exist.
+**Not implemented by the schema itself:** OIDC login/callback, transaction creation/atomic consumption service, session issuance/expiry enforcement, cookie/CSRF endpoints and enforcement; deployment-level cleanup availability and backup deletion policy; atomic advisory-lock Gemini reservation enforcement; provider pricing/model configuration; Gemini calls; usage reconciliation; or account deletion workflow. The application has a lifespan-managed cleanup loop, but the schema does not schedule these features or enforce duration arithmetic. Do not claim pending operational protections until their code and tests exist.
 
 ## Migration artifact
 

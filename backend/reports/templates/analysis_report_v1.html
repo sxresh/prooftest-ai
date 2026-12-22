@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>ProofTest AI — Static Analysis Report</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
+    body { max-width: 920px; margin: 0 auto; padding: 2rem 1.25rem; background: Canvas; color: CanvasText; }
+    header, section, article { border-bottom: 1px solid #8886; padding: 1rem 0; }
+    h1, h2, h3, p { margin: 0.35rem 0; }
+    h1 { font-size: 1.6rem; }
+    h2 { font-size: 1.2rem; margin-top: 1.4rem; }
+    h3 { font-size: 1rem; }
+    .metadata { display: grid; grid-template-columns: minmax(10rem, 15rem) 1fr; gap: 0.35rem 1rem; }
+    .metadata dt { color: GrayText; }
+    .metadata dd { margin: 0; overflow-wrap: anywhere; }
+    .finding { margin-left: 0.5rem; }
+    .finding p { overflow-wrap: anywhere; }
+    .muted { color: GrayText; }
+    @media (max-width: 600px) {
+      body { padding: 1rem 0.75rem; }
+      .metadata { grid-template-columns: 1fr; gap: 0; }
+      .metadata dd { margin-bottom: 0.65rem; }
+    }
+  </style>
+</head>
+<body>
+  <!-- ProofTest AI report template v1.0.0. Static CSS only; no scripts or remote resources. -->
+  <header>
+    <p>ProofTest AI</p>
+    <h1>Static Analysis Report</h1>
+    <p>This report contains static analysis findings. Submitted code was not executed.</p>
+  </header>
+  <main>
+    <section aria-labelledby="report-metadata-title">
+      <h2 id="report-metadata-title">Report metadata</h2>
+      <dl class="metadata">
+        <dt>Analysis ID</dt><dd>{{ANALYSIS_ID}}</dd>
+        <dt>Report schema</dt><dd>{{SCHEMA_VERSION}}</dd>
+        <dt>Generated at (UTC)</dt><dd>{{GENERATED_AT}}</dd>
+        <dt>Analysis created at (UTC)</dt><dd>{{CREATED_AT}}</dd>
+        <dt>Analysis completed at (UTC)</dt><dd>{{COMPLETED_AT}}</dd>
+        <dt>Filename</dt><dd>{{FILENAME}}</dd>
+        <dt>Ruff status</dt><dd>{{RUFF_STATUS}}</dd>
+        <dt>Findings list</dt><dd>{{TRUNCATION_STATUS}}</dd>
+      </dl>
+    </section>
+    <section aria-labelledby="findings-title">
+      <h2 id="findings-title">Findings</h2>
+      <p>{{FINDINGS_SUMMARY}}</p>
+      {{FINDING_SECTIONS}}
+    </section>
+  </main>
+</body>
+</html>

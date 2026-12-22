@@ -64,6 +64,12 @@ class Session(Base):
         ),
         UniqueConstraint("token_hash", name="uq_sessions_token_hash"),
         Index("ix_sessions_user_expiry", "user_id", "expires_at"),
+        Index("ix_sessions_expires_at", "expires_at"),
+        Index(
+            "ix_sessions_revoked_at",
+            "revoked_at",
+            postgresql_where=sql_text("revoked_at IS NOT NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)

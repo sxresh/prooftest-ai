@@ -1,0 +1,11 @@
+title = "ProofTest AI Gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Exclude local Python virtual environment copies from working-directory scans."
+paths = [
+  '''(^|/)\.venv(/|$)''',
+  '''(^|/)\.venv-old-backup(/|$)''',
+]

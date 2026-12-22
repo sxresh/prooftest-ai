@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import logging
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -12,8 +15,23 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
 
-from backend.api.app import create_app
-from backend.core.config import Settings, SettingsConfigurationError
+import backend.api.app as app_module
+from backend.api.app import (
+    _retention_cleanup_loop,
+    _run_bounded_retention_operation,
+    _run_retention_cleanup_cycle,
+    create_app,
+)
+from backend.core.config import (
+    DEFAULT_RETENTION_CLEANUP_BATCH_SIZE,
+    DEFAULT_RETENTION_CLEANUP_INTERVAL_SECONDS,
+    MAX_RETENTION_CLEANUP_BATCH_SIZE,
+    MAX_RETENTION_CLEANUP_INTERVAL_SECONDS,
+    MIN_RETENTION_CLEANUP_INTERVAL_SECONDS,
+    Settings,
+    SettingsConfigurationError,
+)
+from backend.persistence.database import DatabaseConnectionError
 from backend.security.tokens import (
     CSRFKeyRing,
     CSRFTokenManager,
@@ -78,6 +96,12 @@ def test_persistent_keys_remain_usable_across_app_recreation() -> None:
         {"PROOFTEST_CSRF_KEYS_JSON": json.dumps({"active": "c2hvcnQ"})},
         {"PROOFTEST_CSRF_CURRENT_KEY_ID": "missing"},
         {"PROOFTEST_CSRF_PREVIOUS_VALID_UNTIL_JSON": "[]"},
+        {"PROOFTEST_RETENTION_CLEANUP_INTERVAL_SECONDS": "not-an-integer"},
+        {"PROOFTEST_RETENTION_CLEANUP_INTERVAL_SECONDS": "59"},
+        {"PROOFTEST_RETENTION_CLEANUP_INTERVAL_SECONDS": "86401"},
+        {"PROOFTEST_RETENTION_CLEANUP_BATCH_SIZE": "not-an-integer"},
+        {"PROOFTEST_RETENTION_CLEANUP_BATCH_SIZE": "0"},
+        {"PROOFTEST_RETENTION_CLEANUP_BATCH_SIZE": "501"},
     ],
 )
 def test_invalid_authentication_configuration_is_rejected(updates: dict[str, str]) -> None:
@@ -130,6 +154,39 @@ def test_valid_development_database_and_google_settings_pass_runtime_validation(
     settings = _settings()
     settings.require_auth_runtime()
     assert settings.database_url == "sqlite+pysqlite:///:memory:"
+    assert settings.retention_cleanup_interval_seconds == DEFAULT_RETENTION_CLEANUP_INTERVAL_SECONDS
+    assert settings.retention_cleanup_batch_size == DEFAULT_RETENTION_CLEANUP_BATCH_SIZE
+
+
+@pytest.mark.parametrize(
+    "interval",
+    [MIN_RETENTION_CLEANUP_INTERVAL_SECONDS, 600, MAX_RETENTION_CLEANUP_INTERVAL_SECONDS],
+)
+def test_retention_cleanup_interval_accepts_safe_configured_values(interval: int) -> None:
+    settings = _settings(PROOFTEST_RETENTION_CLEANUP_INTERVAL_SECONDS=str(interval))
+    settings.require_auth_runtime()
+    assert settings.retention_cleanup_interval_seconds == interval
+
+
+def test_injected_invalid_retention_cleanup_interval_fails_runtime_validation() -> None:
+    invalid_settings = replace(_settings(), retention_cleanup_interval_seconds=0)
+
+    with pytest.raises(SettingsConfigurationError, match="RETENTION_CLEANUP_INTERVAL_SECONDS"):
+        invalid_settings.require_auth_runtime()
+
+
+@pytest.mark.parametrize("batch_size", [1, 100, MAX_RETENTION_CLEANUP_BATCH_SIZE])
+def test_retention_cleanup_batch_size_accepts_safe_values(batch_size: int) -> None:
+    settings = _settings(PROOFTEST_RETENTION_CLEANUP_BATCH_SIZE=str(batch_size))
+    settings.require_auth_runtime()
+    assert settings.retention_cleanup_batch_size == batch_size
+
+
+def test_injected_invalid_retention_cleanup_batch_size_fails_runtime_validation() -> None:
+    invalid_settings = replace(_settings(), retention_cleanup_batch_size=0)
+
+    with pytest.raises(SettingsConfigurationError, match="RETENTION_CLEANUP_BATCH_SIZE"):
+        invalid_settings.require_auth_runtime()
 
 
 def test_valid_production_postgresql_and_https_origin_pass_runtime_validation() -> None:
@@ -270,6 +327,207 @@ def test_lifespan_wires_injected_services_and_cleans_resources() -> None:
     assert app.state.auth_runtime is None
     assert transport.was_closed
     assert disposed
+
+
+def test_readiness_returns_safe_unavailable_response_when_database_check_fails(
+    monkeypatch,
+) -> None:
+    settings = _settings()
+    engine = create_engine(settings.database_url)
+
+    def unavailable(_engine) -> None:
+        raise DatabaseConnectionError("private database connection detail")
+
+    monkeypatch.setattr(app_module, "check_database_connection", unavailable)
+    app = create_app(settings=settings, database_engine_factory=lambda _settings: engine)
+
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        response = client.get("/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {"status": "not_ready"}
+    assert "private" not in response.text
+
+
+def test_readiness_reports_ready_when_database_check_succeeds(monkeypatch) -> None:
+    settings = _settings()
+    engine = create_engine(settings.database_url)
+    checked_engines = []
+    monkeypatch.setattr(
+        app_module,
+        "check_database_connection",
+        lambda checked: checked_engines.append(checked),
+    )
+    app = create_app(settings=settings, database_engine_factory=lambda _settings: engine)
+
+    with TestClient(app) as client:
+        response = client.get("/ready")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready"}
+    assert checked_engines == [engine]
+
+
+def test_lifespan_starts_and_stops_retention_loop_before_engine_disposal(monkeypatch) -> None:
+    settings = _settings()
+    engine = create_engine(settings.database_url)
+    started = threading.Event()
+    stopped = threading.Event()
+    app_holder = {}
+    received_factories = []
+    disposed = False
+    original_dispose = engine.dispose
+
+    async def wait_for_shutdown(factory, _interval_seconds, stop_event, _batch_size) -> None:
+        received_factories.append(factory)
+        started.set()
+        await stop_event.wait()
+        stopped.set()
+
+    monkeypatch.setattr("backend.api.app._retention_cleanup_loop", wait_for_shutdown)
+
+    def tracked_dispose() -> None:
+        nonlocal disposed
+        assert stopped.is_set()
+        assert app_holder["app"].state.retention_cleanup_task.done()
+        disposed = True
+        original_dispose()
+
+    engine.dispose = tracked_dispose  # type: ignore[method-assign]
+    app = create_app(
+        settings=settings,
+        database_engine_factory=lambda _settings: engine,
+        provider_transport=TrackedTransport(),
+    )
+    app_holder["app"] = app
+
+    with TestClient(app):
+        assert started.wait(timeout=2)
+        assert received_factories == [app.state.auth_runtime.session_factory]
+        assert not app.state.retention_cleanup_task.done()
+
+    assert stopped.is_set()
+    assert disposed
+
+
+def test_retention_cleanup_cycle_runs_all_operations(monkeypatch) -> None:
+    calls = []
+
+    class Repository:
+        def __init__(self, _factory) -> None:
+            pass
+
+        def delete_expired_analyses(self, batch_size: int) -> int:
+            calls.append(("analyses", batch_size))
+            return 0
+
+        def delete_expired_ai_usage_calls(self, batch_size: int) -> int:
+            calls.append(("usage", batch_size))
+            return 0
+
+    class AuthRepository:
+        def __init__(self, _factory) -> None:
+            pass
+
+        def delete_expired_sessions(self, batch_size: int) -> int:
+            calls.append(("sessions", batch_size))
+            return 0
+
+        def delete_expired_oidc_transactions(self, batch_size: int) -> int:
+            calls.append(("oidc", batch_size))
+            return 0
+
+    monkeypatch.setattr("backend.api.app.AnalysisRepository", Repository)
+    monkeypatch.setattr("backend.api.app.AuthenticationRetentionRepository", AuthRepository)
+
+    _run_retention_cleanup_cycle(object())  # type: ignore[arg-type]
+
+    assert [name for name, _batch_size in calls] == ["analyses", "usage", "sessions", "oidc"]
+    assert all(batch_size == 100 for _name, batch_size in calls)
+
+
+def test_retention_cleanup_operations_fail_independently_and_log_safely(
+    caplog, monkeypatch
+) -> None:
+    calls = []
+
+    class Repository:
+        def __init__(self, _factory) -> None:
+            pass
+
+        def delete_expired_analyses(self, _batch_size: int) -> int:
+            calls.append("analyses")
+            raise RuntimeError("private database detail")
+
+        def delete_expired_ai_usage_calls(self, _batch_size: int) -> int:
+            calls.append("usage")
+            return 0
+
+    class AuthRepository:
+        def __init__(self, _factory) -> None:
+            pass
+
+        def delete_expired_sessions(self, _batch_size: int) -> int:
+            calls.append("sessions")
+            return 0
+
+        def delete_expired_oidc_transactions(self, _batch_size: int) -> int:
+            calls.append("oidc")
+            return 0
+
+    with caplog.at_level(logging.WARNING):
+        monkeypatch.setattr("backend.api.app.AnalysisRepository", Repository)
+        monkeypatch.setattr("backend.api.app.AuthenticationRetentionRepository", AuthRepository)
+        _run_retention_cleanup_cycle(object())  # type: ignore[arg-type]
+
+    assert calls == ["analyses", "usage", "sessions", "oidc"]
+    assert "expired analyses" in caplog.text
+    assert "private database detail" not in caplog.text
+
+
+def test_retention_cleanup_batches_are_bounded() -> None:
+    calls = []
+
+    def always_full(batch_size: int) -> int:
+        calls.append(batch_size)
+        return batch_size
+
+    _run_bounded_retention_operation(always_full, "expired analyses", 32)
+
+    assert len(calls) == 5
+    assert set(calls) == {32}
+
+
+def test_retention_loop_cancellation_waits_for_inflight_cleanup(monkeypatch) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def blocked_cycle(_factory, _batch_size) -> None:
+        entered.set()
+        release.wait(timeout=3)
+        finished.set()
+
+    monkeypatch.setattr("backend.api.app._run_retention_cleanup_cycle", blocked_cycle)
+
+    async def exercise_cancellation() -> None:
+        task = asyncio.create_task(
+            _retention_cleanup_loop(object(), 0.01, asyncio.Event())  # type: ignore[arg-type]
+        )
+        assert await asyncio.to_thread(entered.wait, 2)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(exercise_cancellation())
+    assert finished.is_set()
 
 
 def test_partial_startup_failure_disposes_created_engine() -> None:

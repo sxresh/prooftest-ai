@@ -168,7 +168,7 @@ def _cookie(response: httpx.Response, name: str):
     return parsed[name]
 
 
-def test_callback_verifies_identity_creates_session_and_redirects_to_fixed_origin(
+def test_callback_verifies_identity_creates_session_and_redirects_to_app(
     callback_context,
 ):
     client, app, provider_state = callback_context
@@ -182,7 +182,7 @@ def test_callback_verifies_identity_creates_session_and_redirects_to_fixed_origi
     )
 
     assert response.status_code == 302
-    assert response.headers["location"] == f"{TEST_ORIGIN}/"
+    assert response.headers["location"] == f"{TEST_ORIGIN}/app"
     session_cookie = _cookie(response, "__Host-pt_session")
     assert session_cookie.value
     assert session_cookie["secure"]
@@ -217,6 +217,11 @@ def test_callback_verifies_identity_creates_session_and_redirects_to_fixed_origi
         assert stored_session.token_hash == sha256_digest(session_cookie.value)
         assert session_cookie.value.encode("ascii") != stored_session.token_hash
         assert int(provider_state["exchange_calls"]) == 1
+
+    csrf_response = client.get("/auth/csrf", headers={"Origin": TEST_ORIGIN})
+    assert csrf_response.status_code == 200
+    assert set(csrf_response.json()) == {"csrf_token"}
+    assert csrf_response.headers["cache-control"] == "no-store, private"
 
 
 def test_callback_rejects_missing_and_invalid_state(callback_context):
@@ -384,5 +389,5 @@ def test_callback_does_not_accept_caller_redirect_parameters(callback_context):
     )
 
     assert response.status_code == 302
-    assert response.headers["location"] == f"{TEST_ORIGIN}/"
+    assert response.headers["location"] == f"{TEST_ORIGIN}/app"
     assert "attacker.example" not in response.headers["location"]

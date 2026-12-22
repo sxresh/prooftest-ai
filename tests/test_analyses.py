@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from threading import Event
 from uuid import UUID
@@ -20,10 +21,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
 from backend.analysis_engine import AnalysisResult, AnalysisWorkerError, Finding, RuffStatus
-from backend.api.analyses import MAX_REQUEST_BODY_BYTES, AnalysisBodyLimitMiddleware
+from backend.api.analyses import MAX_REQUEST_BODY_BYTES, AnalysisBodyLimitMiddleware, _utc_timestamp
 from backend.api.app import create_app
 from backend.api.dependencies import SESSION_COOKIE_NAME
-from backend.core.config import Settings
+from backend.core.config import MAX_RETENTION_CLEANUP_BATCH_SIZE, Settings
 from backend.persistence.analyses import (
     PROCESSING_LEASE_SECONDS,
     ActiveAnalysisExists,
@@ -33,6 +34,7 @@ from backend.persistence.analyses import (
 )
 from backend.persistence.models import AIUsageCall, Analysis, Base, Suggestion, User
 from backend.persistence.models import Finding as FindingRecord
+from backend.persistence.retention import AuthenticationRetentionRepository
 from backend.security.tokens import CSRFKeyRing
 
 ORIGIN = "https://app.example.test"
@@ -46,6 +48,33 @@ SETTINGS = Settings(
     pkce_encryption_keys=(TEST_FERNET_KEY,),
     csrf_key_ring=CSRFKeyRing("active", {"active": b"a" * 32}, {}),
 )
+
+
+@pytest.mark.parametrize(
+    "batch_size",
+    [0, -1, MAX_RETENTION_CLEANUP_BATCH_SIZE + 1, True, 1.5],
+)
+@pytest.mark.parametrize(
+    "cleanup_method",
+    [
+        "delete_expired_analyses",
+        "delete_expired_ai_usage_calls",
+        "delete_expired_sessions",
+        "delete_expired_oidc_transactions",
+    ],
+)
+def test_retention_cleanup_rejects_invalid_batch_size_before_database_access(
+    batch_size: object, cleanup_method: str
+) -> None:
+    repository_type = (
+        AuthenticationRetentionRepository
+        if cleanup_method in {"delete_expired_sessions", "delete_expired_oidc_transactions"}
+        else AnalysisRepository
+    )
+    repository = repository_type(None)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="Retention cleanup batch size"):
+        getattr(repository, cleanup_method)(batch_size)
 
 
 @pytest.fixture
@@ -93,6 +122,40 @@ def _valid_result() -> AnalysisResult:
     return AnalysisResult("sample.py", (finding,), RuffStatus.COMPLETED)
 
 
+def test_utc_timestamp_attaches_utc_to_naive_datetime() -> None:
+    value = datetime(2026, 1, 2, 3, 4, 5)
+
+    normalized = _utc_timestamp(value)
+
+    assert normalized == value.replace(tzinfo=UTC)
+    assert normalized.utcoffset() == timedelta(0)
+
+
+def test_utc_timestamp_preserves_utc_aware_datetime() -> None:
+    value = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+    normalized = _utc_timestamp(value)
+
+    assert normalized == value
+    assert normalized.utcoffset() == timedelta(0)
+
+
+def test_utc_timestamp_converts_plus_0530_datetime() -> None:
+    value = datetime(2026, 1, 2, 8, 34, 5, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+
+    normalized = _utc_timestamp(value)
+
+    assert normalized == datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    assert normalized.utcoffset() == timedelta(0)
+
+
+def test_utc_timestamp_normalizes_equivalent_instants_to_same_value() -> None:
+    local_value = datetime(2026, 1, 2, 8, 34, 5, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+    utc_value = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+    assert _utc_timestamp(local_value) == _utc_timestamp(utc_value)
+
+
 def _completed_attempt(owner_user_id: UUID, created_at: datetime) -> Analysis:
     return Analysis(
         owner_user_id=owner_user_id,
@@ -109,7 +172,29 @@ def _completed_attempt(owner_user_id: UUID, created_at: datetime) -> Analysis:
     )
 
 
+def _analysis_security_headers(
+    client: TestClient,
+    *,
+    origin: str | None = ORIGIN,
+    include_csrf: bool = True,
+) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if origin is not None:
+        headers["Origin"] = origin
+    if include_csrf:
+        csrf_response = client.get("/auth/csrf", headers={"Origin": ORIGIN})
+        if csrf_response.status_code == 200:
+            headers["X-CSRF-Token"] = csrf_response.json()["csrf_token"]
+    return headers
+
+
 def _post(client: TestClient, payload: object | None = None, **kwargs):
+    supplied_headers = dict(kwargs.pop("headers", {}))
+    include_security = kwargs.pop("include_security", True)
+    headers = _analysis_security_headers(client) if include_security else {}
+    headers.update(supplied_headers)
+    if headers:
+        kwargs["headers"] = headers
     return client.post(
         "/api/v1/analyses",
         json=payload
@@ -120,6 +205,11 @@ def _post(client: TestClient, payload: object | None = None, **kwargs):
         },
         **kwargs,
     )
+
+
+def _analysis_attempt_count(app, user_id: UUID) -> int:
+    with app.state.auth_runtime.session_factory() as db:
+        return db.scalar(select(func.count(Analysis.id)).where(Analysis.owner_user_id == user_id))
 
 
 def _delete_analysis(client: TestClient, path: str, *, origin: str | None = ORIGIN):
@@ -222,13 +312,14 @@ def test_analysis_json_preflight_allows_only_configured_origin_and_content_type(
         headers={
             "Origin": ORIGIN,
             "Access-Control-Request-Method": "POST",
-            "Access-Control-Request-Headers": "content-type",
+            "Access-Control-Request-Headers": "content-type,x-csrf-token",
         },
     )
     assert allowed.status_code == 200
     assert allowed.headers["access-control-allow-origin"] == ORIGIN
     assert allowed.headers["access-control-allow-credentials"] == "true"
     assert "content-type" in allowed.headers["access-control-allow-headers"].casefold()
+    assert "x-csrf-token" in allowed.headers["access-control-allow-headers"].casefold()
 
 
 def test_authentication_is_required_before_json_validation(analysis_client) -> None:
@@ -242,18 +333,62 @@ def test_authentication_is_required_before_json_validation(analysis_client) -> N
     _assert_error(response, 401, "unauthenticated")
 
 
+@pytest.mark.parametrize(
+    ("origin", "csrf_token", "error_code"),
+    [
+        (None, "valid", "origin_not_allowed"),
+        ("https://untrusted.example", "valid", "origin_not_allowed"),
+        (ORIGIN, None, "csrf_invalid"),
+        (ORIGIN, "invalid-proof", "csrf_invalid"),
+    ],
+)
+def test_analysis_rejects_invalid_origin_or_csrf_before_admission(
+    analysis_client, origin, csrf_token, error_code
+) -> None:
+    client, app, user_id = analysis_client
+    current_csrf = client.get("/auth/csrf", headers={"Origin": ORIGIN}).json()["csrf_token"]
+    headers = _analysis_security_headers(client, origin=None, include_csrf=False)
+    if origin is not None:
+        headers["Origin"] = origin
+    if csrf_token == "valid":
+        headers["X-CSRF-Token"] = current_csrf
+    elif csrf_token is not None:
+        headers["X-CSRF-Token"] = csrf_token
+
+    response = _post(client, include_security=False, headers=headers)
+
+    _assert_error(response, 403, error_code)
+    assert _analysis_attempt_count(app, user_id) == 0
+
+
+def test_analysis_rejects_csrf_token_from_another_session_before_admission(analysis_client) -> None:
+    client, app, user_id = analysis_client
+    other_session = app.state.auth_runtime.sessions.create_session(user_id)
+
+    response = _post(
+        client,
+        include_security=False,
+        headers={"Origin": ORIGIN, "X-CSRF-Token": other_session.csrf_token},
+    )
+
+    _assert_error(response, 403, "csrf_invalid")
+    assert _analysis_attempt_count(app, user_id) == 0
+
+
 def test_malformed_json_returns_safe_400(analysis_client) -> None:
     client, _app, _user_id = analysis_client
 
     response = client.post(
-        "/api/v1/analyses", content=b"{", headers={"Content-Type": "application/json"}
+        "/api/v1/analyses",
+        content=b"{",
+        headers={"Content-Type": "application/json", **_analysis_security_headers(client)},
     )
 
     _assert_error(response, 400, "invalid_request")
 
 
 def test_expired_api_operation_budget_returns_safe_503(
-    analysis_client, monkeypatch: pytest.MonkeyPatch
+    analysis_client, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     client, app, user_id = analysis_client
     monkeypatch.setattr("backend.api.analyses.API_OPERATION_TIMEOUT_SECONDS", 0.0)
@@ -261,12 +396,17 @@ def test_expired_api_operation_budget_returns_safe_503(
     response = _post(client)
 
     _assert_error(response, 503, "analysis_unavailable")
+    assert "analysis_503 event=analysis_unavailable" in caplog.text
+    assert "exception_class=TimeoutError" in caplog.text
+    assert "stage=api_operation_deadline" in caplog.text
+    assert response.json()["error"]["request_id"] in caplog.text
     with app.state.auth_runtime.session_factory() as db:
         assert db.scalar(select(Analysis.id).where(Analysis.owner_user_id == user_id)) is None
 
 
 def test_asgi_operation_deadline_returns_safe_503(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     monkeypatch.setattr("backend.api.analyses.API_OPERATION_TIMEOUT_SECONDS", 0.05)
     messages = []
@@ -291,6 +431,9 @@ def test_asgi_operation_deadline_returns_safe_503(
 
     assert messages[0]["status"] == 503
     assert b"analysis_unavailable" in messages[-1]["body"]
+    assert "analysis_503 event=analysis_unavailable" in caplog.text
+    assert "exception_class=TimeoutError" in caplog.text
+    assert "stage=api_operation_deadline" in caplog.text
 
 
 def test_invalid_request_returns_safe_422(analysis_client) -> None:
@@ -309,7 +452,7 @@ def test_invalid_unicode_surrogate_returns_safe_422(analysis_client) -> None:
     response = client.post(
         "/api/v1/analyses",
         content=b'{"source":{"kind":"text","filename":"sample.py","source_text":"\\ud800"}}',
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **_analysis_security_headers(client)},
     )
 
     _assert_error(response, 422, "invalid_input")
@@ -324,7 +467,7 @@ def test_body_limit_rejects_after_authentication_and_counts_oversized_attempt(
     response = client.post(
         "/api/v1/analyses",
         content=b" " * (MAX_REQUEST_BODY_BYTES + 1),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **_analysis_security_headers(client)},
     )
 
     _assert_error(response, 401, "unauthenticated")
@@ -341,7 +484,7 @@ def test_body_limit_rejects_after_authentication_and_counts_oversized_attempt(
     response = client.post(
         "/api/v1/analyses",
         content=b" " * (MAX_REQUEST_BODY_BYTES + 1),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **_analysis_security_headers(client)},
     )
     _assert_error(response, 413, "request_too_large")
     with app.state.auth_runtime.session_factory() as db:
@@ -380,17 +523,34 @@ def test_existing_active_claim_returns_409(analysis_client) -> None:
 
 
 def test_analysis_failure_retains_failed_attempt(
-    analysis_client, monkeypatch: pytest.MonkeyPatch
+    analysis_client, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     client, app, user_id = analysis_client
 
     def fail_analysis(*_args):
-        raise AnalysisWorkerError("ast_timeout", "Analysis worker timed out.")
+        raise AnalysisWorkerError("ast_timeout", "private exception detail")
 
     monkeypatch.setattr("backend.api.analyses.analyze_source", fail_analysis)
-    response = _post(client)
+    source_marker = "private-submitted-source-marker"
+    response = _post(
+        client,
+        {
+            "source": {
+                "kind": "text",
+                "filename": "safe.py",
+                "source_text": f"value = '{source_marker}'\n",
+            },
+            "include_ai_explanation": False,
+        },
+    )
 
     _assert_error(response, 503, "analysis_unavailable")
+    assert "analysis_503 event=analysis_unavailable" in caplog.text
+    assert "exception_class=AnalysisWorkerError" in caplog.text
+    assert "stage=analysis_execution" in caplog.text
+    assert response.json()["error"]["request_id"] in caplog.text
+    assert "private exception detail" not in caplog.text
+    assert source_marker not in caplog.text
     with app.state.auth_runtime.session_factory() as db:
         attempt = db.scalar(select(Analysis).where(Analysis.owner_user_id == user_id))
         assert attempt is not None
@@ -399,8 +559,129 @@ def test_analysis_failure_retains_failed_attempt(
         assert attempt.retention_expires_at - attempt.finished_at == timedelta(hours=24)
 
 
-def test_database_failure_returns_safe_503(
+def test_max_findings_and_long_ascii_filename_return_success(
     analysis_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _app, _user_id = analysis_client
+    filename = f"{'a' * 509}.py"
+    findings = tuple(
+        Finding(
+            rule_id="F401",
+            title="Unused import",
+            description="A" * 400,
+            severity="warning",
+            line_number=index + 1,
+            column_number=1,
+            source_location=f"{filename}:{index + 1}:1",
+            origin="ruff",
+        )
+        for index in range(100)
+    )
+    monkeypatch.setattr(
+        "backend.api.analyses.analyze_source",
+        lambda *_args: AnalysisResult(filename, findings, RuffStatus.COMPLETED),
+    )
+
+    response = _post(
+        client,
+        {
+            "source": {"kind": "text", "filename": filename, "source_text": "pass\n"},
+            "include_ai_explanation": False,
+        },
+    )
+
+    assert response.status_code == 201
+    assert len(response.json()["findings"]) == 100
+
+
+def test_empty_findings_and_suggestions_return_success(
+    analysis_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _app, _user_id = analysis_client
+    monkeypatch.setattr(
+        "backend.api.analyses.analyze_source",
+        lambda *_args: AnalysisResult("sample.py", (), RuffStatus.COMPLETED),
+    )
+
+    response = _post(client)
+
+    assert response.status_code == 201
+    assert response.json()["findings"] == []
+    assert response.json()["suggestions"] == []
+
+
+def test_multibyte_max_filename_and_findings_report_response_size_validation_safely(
+    analysis_client, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client, _app, _user_id = analysis_client
+    filename = f"{'😀' * 509}.py"
+    findings = tuple(
+        Finding(
+            rule_id="F401",
+            title="Unused import",
+            description="Synthetic diagnostic.",
+            severity="warning",
+            line_number=index + 1,
+            column_number=1,
+            source_location=f"{filename}:{index + 1}:1",
+            origin="ruff",
+        )
+        for index in range(100)
+    )
+    monkeypatch.setattr(
+        "backend.api.analyses.analyze_source",
+        lambda *_args: AnalysisResult(filename, findings, RuffStatus.COMPLETED),
+    )
+
+    response = _post(
+        client,
+        {
+            "source": {"kind": "text", "filename": filename, "source_text": "pass\n"},
+            "include_ai_explanation": False,
+        },
+    )
+
+    _assert_error(response, 503, "analysis_unavailable")
+    assert "model_class=AnalysisResponse" in caplog.text
+    assert "loc=$model" in caplog.text
+    assert "validation_error_type=value_error" in caplog.text
+    assert "stage=analysis_persistence" in caplog.text
+    assert response.json()["error"]["request_id"] in caplog.text
+    assert filename not in caplog.text
+    assert "input=" not in caplog.text
+
+
+def test_response_validation_error_logs_allowlisted_finding_location(
+    analysis_client, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client, _app, _user_id = analysis_client
+    source_marker = "private-source-marker"
+    invalid_finding = Finding(
+        "AST100",
+        source_marker * 10,
+        "Synthetic diagnostic.",
+        "info",
+        1,
+        1,
+        "safe.py:1:1",
+        "python_ast",
+    )
+    monkeypatch.setattr(
+        "backend.api.analyses.analyze_source",
+        lambda *_args: AnalysisResult("safe.py", (invalid_finding,), RuffStatus.COMPLETED),
+    )
+
+    response = _post(client)
+
+    _assert_error(response, 503, "analysis_unavailable")
+    assert "model_class=FindingResponse" in caplog.text
+    assert "loc=title" in caplog.text
+    assert "validation_error_type=string_too_long" in caplog.text
+    assert source_marker not in caplog.text
+
+
+def test_database_failure_returns_safe_503(
+    analysis_client, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     client, _app, _user_id = analysis_client
 
@@ -412,6 +693,30 @@ def test_database_failure_returns_safe_503(
 
     _assert_error(response, 503, "analysis_unavailable")
     assert "sensitive database detail" not in response.text
+    assert "exception_class=SQLAlchemyError" in caplog.text
+    assert "stage=analysis_admission" in caplog.text
+    assert response.json()["error"]["request_id"] in caplog.text
+    assert "sensitive database detail" not in caplog.text
+
+
+def test_csrf_verifier_failure_logs_only_safe_diagnostic_metadata(
+    analysis_client, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client, app, _user_id = analysis_client
+    caplog.set_level(logging.WARNING, logger="backend.api.analyses")
+    secret_marker = "private-csrf-backend-detail"
+
+    def fail_verification(*_args):
+        raise RuntimeError(secret_marker)
+
+    monkeypatch.setattr(app.state.auth_runtime.csrf, "verify", fail_verification)
+    response = _post(client)
+
+    _assert_error(response, 503, "analysis_unavailable")
+    assert "exception_class=RuntimeError" in caplog.text
+    assert "stage=csrf_verification" in caplog.text
+    assert response.json()["error"]["request_id"] in caplog.text
+    assert secret_marker not in caplog.text
 
 
 def test_same_owner_claims_are_serialized_and_expired_claim_can_be_reclaimed(
@@ -1062,12 +1367,35 @@ def test_quota_is_checked_before_body_parsing_and_rejection_adds_no_attempt(
     response = client.post(
         "/api/v1/analyses",
         content=b"not-json",
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **_analysis_security_headers(client)},
     )
 
     _assert_error(response, 429, "rate_limit_exceeded")
     with app.state.auth_runtime.session_factory() as db:
         assert db.scalar(select(func.count(Analysis.id))) == 5
+
+
+def test_rejected_csrf_does_not_consume_analysis_quota(analysis_client) -> None:
+    client, app, user_id = analysis_client
+    now = datetime.now(UTC)
+    with app.state.auth_runtime.session_factory.begin() as db:
+        db.add_all(
+            _completed_attempt(user_id, now - timedelta(seconds=30, microseconds=index))
+            for index in range(5)
+        )
+
+    rejected = _post(
+        client,
+        include_security=False,
+        headers={"Origin": ORIGIN, "X-CSRF-Token": "invalid-proof"},
+    )
+    _assert_error(rejected, 403, "csrf_invalid")
+    assert _analysis_attempt_count(app, user_id) == 5
+
+    quota_rejected = _post(client)
+
+    _assert_error(quota_rejected, 429, "rate_limit_exceeded")
+    assert _analysis_attempt_count(app, user_id) == 5
 
 
 def test_active_conflict_is_a_failed_attempt_not_a_second_processing_claim(

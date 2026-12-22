@@ -12,7 +12,7 @@ All six team members also approved removing the `details` field from MVP API err
 
 All six team members approved the Milestone 4D authentication and session design: Google OIDC using Authorization Code Flow with PKCE S256; issuer-and-subject identity mapping; 32-byte cryptographically random session tokens with SHA-256 hashes only; 30-minute idle and 12-hour absolute session lifetimes; HMAC-derived CSRF tokens with previous-key overlap and safe handling of concurrent rotation; authenticated `GET /auth/csrf`; an OIDC login transaction table with 10-minute expiry and a unique browser-binding cookie per transaction; no per-browser transaction-count limit; Secure, HttpOnly, SameSite=Lax session cookies; POST logout with session revocation; and same-origin deployment preference. Approval is recorded for all six members; no individual names or approval dates were supplied.
 
-The existing `users` and `sessions` tables remain. The OIDC transaction table is additive and must be introduced in a new migration; migration `20261112_0001` must not be edited. This approval establishes design decisions, not implemented authentication behavior. Provider credentials, HMAC/encryption keys, and other secrets must be provisioned outside source control; no values are recorded here.
+The existing `users` and `sessions` tables remain. The OIDC transaction table is additive and must be introduced in a new migration; migration `20261112_0001` must not be edited. This approval establishes design decisions, not implemented authentication behavior. Authentication configuration must be supplied through approved secret-management channels and must not be recorded in source-controlled documentation.
 
 ## Decision 1 — MVP scope
 

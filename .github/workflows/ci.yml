@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend tests and Ruff
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: sqlite+pysqlite:///:memory:
+      PROOFTEST_TEST_DATABASE_URL: postgresql+psycopg://postgres:prooftest-ci-only@127.0.0.1:5433/prooftest_test
+      PROOFTEST_ENVIRONMENT: test
+      PROOFTEST_FRONTEND_ORIGINS: http://localhost:5173
+      PROOFTEST_PKCE_FERNET_KEYS: MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
+      PROOFTEST_CSRF_CURRENT_KEY_ID: ci
+      PROOFTEST_CSRF_KEYS_JSON: '{"ci":"Y2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2M"}'
+      GOOGLE_OIDC_CLIENT_ID: ci-client.apps.googleusercontent.com
+      GOOGLE_OIDC_CLIENT_SECRET: ci-only-placeholder
+      GOOGLE_OIDC_REDIRECT_URI: http://localhost:8000/auth/callback
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install backend development dependencies
+        run: python -m pip install -e ".[dev]"
+
+      - name: Start disposable PostgreSQL test database
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --detach --rm --name prooftest-ci-postgres \
+            --publish 127.0.0.1:5433:5433 \
+            --env POSTGRES_PASSWORD=prooftest-ci-only \
+            --env POSTGRES_DB=prooftest_test \
+            postgres:16 -c port=5433
+          for attempt in {1..30}; do
+            if docker exec prooftest-ci-postgres pg_isready -U postgres -d prooftest_test -p 5433; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs prooftest-ci-postgres
+          exit 1
+
+      - name: Apply migrations to disposable test database
+        env:
+          DATABASE_URL: postgresql+psycopg://postgres:prooftest-ci-only@127.0.0.1:5433/prooftest_test
+        run: alembic upgrade head
+
+      - name: Run backend tests
+        run: python -m pytest -q
+
+      - name: Check Ruff lint
+        run: ruff check .
+
+      - name: Check Ruff formatting
+        run: ruff format --check .
+
+  frontend:
+    name: Frontend tests and build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.12.0"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend tests
+        run: npm test
+
+      - name: Check frontend types
+        run: npm run typecheck
+
+      - name: Build frontend
+        run: npm run build
+
+  container:
+    name: Build backend container
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build Docker image without publishing
+        run: docker build --tag "prooftest-ai:${GITHUB_SHA}" .

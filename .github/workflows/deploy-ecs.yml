@@ -1,0 +1,137 @@
+name: Deploy ECS (manual template)
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_deployment:
+        description: Confirm this manually requested production deployment
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-ecs-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # Deployment stays disabled until both explicit gates are enabled in GitHub.
+    if: >-
+      ${{
+        github.ref == 'refs/heads/main' &&
+        inputs.enable_deployment &&
+        vars.AWS_DEPLOY_ENABLED == 'true'
+      }}
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ap-south-1
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+      AWS_ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
+      AWS_ECS_CLUSTER: ${{ vars.AWS_ECS_CLUSTER }}
+      AWS_ECS_SERVICE: ${{ vars.AWS_ECS_SERVICE }}
+      AWS_ECS_TASK_DEFINITION: ${{ vars.AWS_ECS_TASK_DEFINITION }}
+      AWS_ECS_CONTAINER_NAME: ${{ vars.AWS_ECS_CONTAINER_NAME }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate deployment configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in \
+            AWS_ACCOUNT_ID \
+            AWS_DEPLOY_ROLE_ARN \
+            AWS_ECR_REPOSITORY \
+            AWS_ECS_CLUSTER \
+            AWS_ECS_SERVICE \
+            AWS_ECS_TASK_DEFINITION \
+            AWS_ECS_CONTAINER_NAME; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Required GitHub environment variable ${name} is not configured."
+              exit 1
+            fi
+          done
+
+      - name: Assume the deployment role using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ap-south-1
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          role-session-name: prooftest-${{ github.run_id }}
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+
+      - name: Build and publish the commit image
+        id: image
+        shell: bash
+        env:
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          set -euo pipefail
+          image_uri="${ECR_REGISTRY}/${AWS_ECR_REPOSITORY}:${GITHUB_SHA}"
+          docker build --tag "$image_uri" .
+          docker push "$image_uri"
+          echo "uri=$image_uri" >> "$GITHUB_OUTPUT"
+
+      - name: Register a task definition using the new image
+        id: task-definition
+        shell: bash
+        env:
+          IMAGE_URI: ${{ steps.image.outputs.uri }}
+        run: |
+          set -euo pipefail
+          source_task_definition="$(mktemp)"
+          rendered_task_definition="$(mktemp)"
+          trap 'rm -f "$source_task_definition" "$rendered_task_definition"' EXIT
+
+          aws ecs describe-task-definition \
+            --task-definition "$AWS_ECS_TASK_DEFINITION" \
+            --query taskDefinition \
+            --output json > "$source_task_definition"
+
+          if ! jq -e --arg name "$AWS_ECS_CONTAINER_NAME" \
+            'any(.containerDefinitions[]; .name == $name)' \
+            "$source_task_definition" > /dev/null; then
+            echo "::error::Configured container name is not present in the ECS task definition."
+            exit 1
+          fi
+
+          jq --arg name "$AWS_ECS_CONTAINER_NAME" --arg image "$IMAGE_URI" '
+            del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                .compatibilities, .registeredAt, .registeredBy)
+            | (.containerDefinitions[] | select(.name == $name).image) = $image
+          ' "$source_task_definition" > "$rendered_task_definition"
+
+          task_definition_arn="$(aws ecs register-task-definition \
+            --cli-input-json "file://${rendered_task_definition}" \
+            --query 'taskDefinition.taskDefinitionArn' \
+            --output text)"
+          echo "arn=$task_definition_arn" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy and wait for ECS stability
+        env:
+          TASK_DEFINITION_ARN: ${{ steps.task-definition.outputs.arn }}
+        run: |
+          set -euo pipefail
+          aws ecs update-service \
+            --cluster "$AWS_ECS_CLUSTER" \
+            --service "$AWS_ECS_SERVICE" \
+            --task-definition "$TASK_DEFINITION_ARN" \
+            --query 'service.serviceArn' \
+            --output text > /dev/null
+          aws ecs wait services-stable \
+            --cluster "$AWS_ECS_CLUSTER" \
+            --services "$AWS_ECS_SERVICE"

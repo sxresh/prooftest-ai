@@ -205,7 +205,7 @@ def callback(request: Request) -> Response:
         )
 
     origin = runtime.frontend_origin
-    response = RedirectResponse(f"{origin}/", status_code=status.HTTP_302_FOUND)
+    response = RedirectResponse(f"{origin}/app", status_code=status.HTTP_302_FOUND)
     response.set_cookie(
         key="__Host-pt_session",
         value=session.session_token,

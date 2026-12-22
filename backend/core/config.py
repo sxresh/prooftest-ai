@@ -20,6 +20,11 @@ from backend.security.tokens import CSRFKeyRing, SecurityConfigurationError
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MAX_CSRF_PREVIOUS_KEY_OVERLAP = timedelta(hours=12)
+DEFAULT_RETENTION_CLEANUP_INTERVAL_SECONDS = 3600
+MIN_RETENTION_CLEANUP_INTERVAL_SECONDS = 60
+MAX_RETENTION_CLEANUP_INTERVAL_SECONDS = 86400
+DEFAULT_RETENTION_CLEANUP_BATCH_SIZE = 100
+MAX_RETENTION_CLEANUP_BATCH_SIZE = 500
 
 
 class SettingsConfigurationError(ValueError):
@@ -41,6 +46,8 @@ class Settings:
     frontend_origins: tuple[str, ...] = ()
     pkce_encryption_keys: tuple[bytes, ...] = field(default=(), repr=False)
     csrf_key_ring: CSRFKeyRing | None = field(default=None, repr=False)
+    retention_cleanup_interval_seconds: int = DEFAULT_RETENTION_CLEANUP_INTERVAL_SECONDS
+    retention_cleanup_batch_size: int = DEFAULT_RETENTION_CLEANUP_BATCH_SIZE
 
     @classmethod
     def from_environment(cls) -> Settings:
@@ -61,6 +68,28 @@ class Settings:
             raise SettingsConfigurationError("PROOFTEST_PORT must be an integer") from None
         if not 1 <= port <= 65535:
             raise SettingsConfigurationError("PROOFTEST_PORT must be between 1 and 65535")
+        interval_text = environ.get(
+            "PROOFTEST_RETENTION_CLEANUP_INTERVAL_SECONDS",
+            str(DEFAULT_RETENTION_CLEANUP_INTERVAL_SECONDS),
+        )
+        try:
+            retention_cleanup_interval_seconds = int(interval_text)
+        except (TypeError, ValueError):
+            raise SettingsConfigurationError(
+                "PROOFTEST_RETENTION_CLEANUP_INTERVAL_SECONDS must be an integer"
+            ) from None
+        _validate_retention_cleanup_interval(retention_cleanup_interval_seconds)
+        batch_size_text = environ.get(
+            "PROOFTEST_RETENTION_CLEANUP_BATCH_SIZE",
+            str(DEFAULT_RETENTION_CLEANUP_BATCH_SIZE),
+        )
+        try:
+            retention_cleanup_batch_size = int(batch_size_text)
+        except (TypeError, ValueError):
+            raise SettingsConfigurationError(
+                "PROOFTEST_RETENTION_CLEANUP_BATCH_SIZE must be an integer"
+            ) from None
+        _validate_retention_cleanup_batch_size(retention_cleanup_batch_size)
         if not app_name.strip() or not environment.strip() or not host.strip():
             raise SettingsConfigurationError("Application name, environment, and host are required")
         environment = environment.strip()
@@ -96,6 +125,8 @@ class Settings:
             frontend_origins=origins,
             pkce_encryption_keys=pkce_keys,
             csrf_key_ring=csrf_ring,
+            retention_cleanup_interval_seconds=retention_cleanup_interval_seconds,
+            retention_cleanup_batch_size=retention_cleanup_batch_size,
         )
 
     def require_auth_runtime(self) -> None:
@@ -103,6 +134,8 @@ class Settings:
         if not self.frontend_origins or not self.pkce_encryption_keys or self.csrf_key_ring is None:
             raise SettingsConfigurationError("Authentication runtime configuration is incomplete")
         try:
+            _validate_retention_cleanup_interval(self.retention_cleanup_interval_seconds)
+            _validate_retention_cleanup_batch_size(self.retention_cleanup_batch_size)
             if not isinstance(self.environment, str) or not self.environment.strip():
                 raise SettingsConfigurationError("Authentication runtime configuration is invalid")
             _validate_database_url(self.database_url, self.environment)
@@ -141,6 +174,28 @@ class Settings:
             raise SettingsConfigurationError(
                 "Authentication runtime configuration is invalid"
             ) from None
+
+
+def _validate_retention_cleanup_interval(value: object) -> None:
+    if (
+        type(value) is not int
+        or not MIN_RETENTION_CLEANUP_INTERVAL_SECONDS
+        <= value
+        <= MAX_RETENTION_CLEANUP_INTERVAL_SECONDS
+    ):
+        raise SettingsConfigurationError(
+            "PROOFTEST_RETENTION_CLEANUP_INTERVAL_SECONDS must be between "
+            f"{MIN_RETENTION_CLEANUP_INTERVAL_SECONDS} and "
+            f"{MAX_RETENTION_CLEANUP_INTERVAL_SECONDS} seconds"
+        )
+
+
+def _validate_retention_cleanup_batch_size(value: object) -> None:
+    if type(value) is not int or not 1 <= value <= MAX_RETENTION_CLEANUP_BATCH_SIZE:
+        raise SettingsConfigurationError(
+            "PROOFTEST_RETENTION_CLEANUP_BATCH_SIZE must be between 1 and "
+            f"{MAX_RETENTION_CLEANUP_BATCH_SIZE}"
+        )
 
 
 def _parse_frontend_origins(raw: str, *, require_https: bool) -> tuple[str, ...]:
