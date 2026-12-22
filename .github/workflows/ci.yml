@@ -18,7 +18,7 @@ jobs:
     name: Backend tests and Ruff
     runs-on: ubuntu-latest
     env:
-      DATABASE_URL: sqlite+pysqlite:///:memory:
+      DATABASE_URL: "sqlite+pysqlite:///:memory:"
       PROOFTEST_TEST_DATABASE_URL: postgresql+psycopg://postgres:prooftest-ci-only@127.0.0.1:5433/prooftest_test
       PROOFTEST_ENVIRONMENT: test
       PROOFTEST_FRONTEND_ORIGINS: http://localhost:5173
