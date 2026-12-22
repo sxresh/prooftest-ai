@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { resolve } from "node:path";
 import {
   browserEnvironment,
   edgeLaunchOptions,
@@ -28,7 +29,7 @@ test("browser environment excludes E2E IPC capability values", () => {
 });
 
 test("Edge launch uses the validated runner path without exposing it to the browser", () => {
-  const executablePath = String.raw`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`;
+  const executablePath = resolve("msedge.exe");
   const options = edgeLaunchOptions({
     PATH: "local-path",
     PROOFTEST_E2E_EDGE_EXECUTABLE: executablePath,
