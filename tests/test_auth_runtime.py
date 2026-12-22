@@ -193,9 +193,29 @@ def test_valid_production_postgresql_and_https_origin_pass_runtime_validation() 
     settings = _settings(
         PROOFTEST_ENVIRONMENT="production",
         PROOFTEST_FRONTEND_ORIGINS="https://app.example.test",
-        DATABASE_URL="postgresql+psycopg://db.example.test/prooftest",
+        DATABASE_URL=(
+            "postgresql+psycopg://db.example.test/prooftest"
+            "?sslmode=verify-full&sslrootcert=/etc/ssl/certs/rds-global-bundle.pem"
+        ),
     )
     settings.require_auth_runtime()
+
+
+def test_production_runtime_rejects_sqlite_database_url() -> None:
+    settings = _settings(PROOFTEST_ENVIRONMENT="production")
+
+    with pytest.raises(SettingsConfigurationError, match="DATABASE_URL"):
+        settings.require_auth_runtime()
+
+
+def test_production_runtime_rejects_postgresql_without_verified_rds_tls() -> None:
+    settings = _settings(
+        PROOFTEST_ENVIRONMENT="production",
+        DATABASE_URL="postgresql+psycopg://db.example.test/prooftest",
+    )
+
+    with pytest.raises(SettingsConfigurationError, match="DATABASE_URL"):
+        settings.require_auth_runtime()
 
 
 def test_csrf_active_and_previous_key_overlap_is_loaded() -> None:

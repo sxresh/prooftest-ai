@@ -16,7 +16,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN groupadd --system --gid 10001 prooftest \
     && useradd --system --uid 10001 --gid prooftest --home-dir /nonexistent \
-        --shell /usr/sbin/nologin prooftest
+        --shell /usr/sbin/nologin prooftest \
+    && python -c "from urllib.request import urlopen; path='/etc/ssl/certs/rds-global-bundle.pem'; bundle=urlopen('https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem', timeout=30).read(); assert bundle.startswith(b'-----BEGIN CERTIFICATE-----'); open(path, 'wb').write(bundle)"
 
 WORKDIR /app
 COPY --from=builder /install/ /usr/local/

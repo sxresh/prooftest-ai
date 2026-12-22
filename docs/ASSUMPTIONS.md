@@ -8,3 +8,8 @@
 - Test counts, database revision/table state, and the successful cleanup-test and PostgreSQL integration-suite runs recorded in `docs/PROGRESS.md` are user-reported results, not independently rerun during this documentation update.
 - The cleanup test's `finally` clause is scoped to its generated usage-record UUIDs; historical orphan rows from earlier runs are not assumed to have been removed.
 - Product scope beyond existing implementation remains a proposal pending approval by all six team members.
+- Phase 2 repository templates assume GitHub `main` is the protected production branch and that a protected GitHub Environment named `production` will require approval; neither GitHub setting is created or verified by repository changes.
+- Phase 2 ECS task rendering accepts secret ARNs and public configuration only. Runtime database/OAuth/PKCE/CSRF values are expected to live in Secrets Manager and are never loaded by the renderer.
+- Private ECS tasks cannot reach Google's OIDC endpoints through AWS service VPC endpoints alone. NAT or a separately approved controlled egress proxy is required; no public task IP is an acceptable substitute.
+- `app.prooftest.in` and `origin.prooftest.in` are candidate hostnames for architecture documentation, not confirmed DNS records. The GoDaddy apex-domain redirect method remains undecided.
+- The requested initial single-task and Single-AZ design is treated as a cost choice with accepted availability risk pending owner confirmation.

@@ -1,0 +1,54 @@
+{
+  "family": "prooftest-ai-api",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "1024",
+  "memory": "2048",
+  "executionRoleArn": "__RENDER_REQUIRED__",
+  "containerDefinitions": [
+    {
+      "name": "prooftest-api",
+      "image": "__RENDER_REQUIRED__",
+      "essential": true,
+      "user": "10001:10001",
+      "stopTimeout": 60,
+      "portMappings": [
+        { "containerPort": 8000, "protocol": "tcp" }
+      ],
+      "healthCheck": {
+        "command": [
+          "CMD-SHELL",
+          "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)\""
+        ],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 30
+      },
+      "environment": [
+        { "name": "PROOFTEST_ENVIRONMENT", "value": "production" },
+        { "name": "PROOFTEST_FRONTEND_ORIGINS", "value": "__RENDER_REQUIRED__" },
+        { "name": "GOOGLE_OIDC_CLIENT_ID", "value": "__RENDER_REQUIRED__" },
+        { "name": "GOOGLE_OIDC_REDIRECT_URI", "value": "__RENDER_REQUIRED__" },
+        { "name": "PROOFTEST_CSRF_CURRENT_KEY_ID", "value": "__RENDER_REQUIRED__" },
+        { "name": "PROOFTEST_CSRF_PREVIOUS_VALID_UNTIL_JSON", "value": "{}" },
+        { "name": "PROOFTEST_RETENTION_CLEANUP_INTERVAL_SECONDS", "value": "3600" },
+        { "name": "PROOFTEST_RETENTION_CLEANUP_BATCH_SIZE", "value": "100" }
+      ],
+      "secrets": [
+        { "name": "DATABASE_URL", "valueFrom": "__RENDER_REQUIRED__" },
+        { "name": "GOOGLE_OIDC_CLIENT_SECRET", "valueFrom": "__RENDER_REQUIRED__" },
+        { "name": "PROOFTEST_PKCE_FERNET_KEYS", "valueFrom": "__RENDER_REQUIRED__" },
+        { "name": "PROOFTEST_CSRF_KEYS_JSON", "valueFrom": "__RENDER_REQUIRED__" }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "__RENDER_REQUIRED__",
+          "awslogs-region": "ap-south-1",
+          "awslogs-stream-prefix": "api"
+        }
+      }
+    }
+  ]
+}

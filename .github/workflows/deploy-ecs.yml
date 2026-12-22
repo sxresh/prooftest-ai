@@ -1,10 +1,15 @@
-name: Deploy ECS (manual template)
+name: Deploy ECS (manual, gated)
 
 on:
   workflow_dispatch:
     inputs:
       enable_deployment:
         description: Confirm this manually requested production deployment
+        type: boolean
+        required: true
+        default: false
+      migration_complete:
+        description: Confirm the migration workflow succeeded for this exact commit
         type: boolean
         required: true
         default: false
@@ -18,17 +23,18 @@ concurrency:
 
 jobs:
   deploy:
-    # Deployment stays disabled until both explicit gates are enabled in GitHub.
     if: >-
       ${{
         github.ref == 'refs/heads/main' &&
         inputs.enable_deployment &&
+        inputs.migration_complete &&
         vars.AWS_DEPLOY_ENABLED == 'true'
       }}
     runs-on: ubuntu-latest
     environment:
       name: production
     permissions:
+      actions: read
       contents: read
       id-token: write
     env:
@@ -38,100 +44,142 @@ jobs:
       AWS_ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
       AWS_ECS_CLUSTER: ${{ vars.AWS_ECS_CLUSTER }}
       AWS_ECS_SERVICE: ${{ vars.AWS_ECS_SERVICE }}
+      AWS_S3_FRONTEND_BUCKET: ${{ vars.AWS_S3_FRONTEND_BUCKET }}
+      AWS_CLOUDFRONT_DISTRIBUTION_ID: ${{ vars.AWS_CLOUDFRONT_DISTRIBUTION_ID }}
+      VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
       AWS_ECS_TASK_DEFINITION: ${{ vars.AWS_ECS_TASK_DEFINITION }}
       AWS_ECS_CONTAINER_NAME: ${{ vars.AWS_ECS_CONTAINER_NAME }}
+      AWS_ECS_EXECUTION_ROLE_ARN: ${{ vars.AWS_ECS_EXECUTION_ROLE_ARN }}
+      AWS_CLOUDWATCH_LOG_GROUP: ${{ vars.AWS_CLOUDWATCH_LOG_GROUP }}
+      AWS_SECRET_DATABASE_URL_ARN: ${{ vars.AWS_SECRET_DATABASE_URL_ARN }}
+      AWS_SECRET_GOOGLE_OIDC_CLIENT_SECRET_ARN: ${{ vars.AWS_SECRET_GOOGLE_OIDC_CLIENT_SECRET_ARN }}
+      AWS_SECRET_PKCE_FERNET_KEYS_ARN: ${{ vars.AWS_SECRET_PKCE_FERNET_KEYS_ARN }}
+      AWS_SECRET_CSRF_KEYS_JSON_ARN: ${{ vars.AWS_SECRET_CSRF_KEYS_JSON_ARN }}
+      PROOFTEST_FRONTEND_ORIGINS: ${{ vars.PROOFTEST_FRONTEND_ORIGINS }}
+      GOOGLE_OIDC_CLIENT_ID: ${{ vars.GOOGLE_OIDC_CLIENT_ID }}
+      GOOGLE_OIDC_REDIRECT_URI: ${{ vars.GOOGLE_OIDC_REDIRECT_URI }}
+      PROOFTEST_CSRF_CURRENT_KEY_ID: ${{ vars.PROOFTEST_CSRF_CURRENT_KEY_ID }}
+      PROOFTEST_CSRF_PREVIOUS_VALID_UNTIL_JSON: ${{ vars.PROOFTEST_CSRF_PREVIOUS_VALID_UNTIL_JSON || '{}' }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Validate deployment configuration
+      - name: Set up Python for task definition validation
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Validate settings and render task definition before AWS access
+        env:
+          AWS_IMAGE_URI: ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.ap-south-1.amazonaws.com/${{ vars.AWS_ECR_REPOSITORY }}:deploy-${{ github.sha }}-${{ github.run_id }}
+        run: python scripts/render_ecs_task_definition.py --output "$RUNNER_TEMP/task-definition.json"
+
+      - name: Validate deployment target
         shell: bash
         run: |
           set -euo pipefail
-          for name in \
-            AWS_ACCOUNT_ID \
-            AWS_DEPLOY_ROLE_ARN \
-            AWS_ECR_REPOSITORY \
-            AWS_ECS_CLUSTER \
-            AWS_ECS_SERVICE \
-            AWS_ECS_TASK_DEFINITION \
-            AWS_ECS_CONTAINER_NAME; do
+          for name in AWS_DEPLOY_ROLE_ARN AWS_ECS_CLUSTER AWS_ECS_SERVICE \
+            AWS_S3_FRONTEND_BUCKET AWS_CLOUDFRONT_DISTRIBUTION_ID; do
             if [[ -z "${!name}" ]]; then
-              echo "::error::Required GitHub environment variable ${name} is not configured."
+              echo "::error::Required deployment setting ${name} is missing."
               exit 1
             fi
           done
 
-      - name: Assume the deployment role using GitHub OIDC
+      - name: Verify successful migration for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/migrate-ecs.yml/runs?head_sha=${GITHUB_SHA}&event=workflow_dispatch&per_page=100" \
+            > "$RUNNER_TEMP/migration-runs.json"
+          if ! jq -e --arg sha "$GITHUB_SHA" \
+            'any(.workflow_runs[]; .head_sha == $sha and .conclusion == "success")' \
+            "$RUNNER_TEMP/migration-runs.json" > /dev/null; then
+            echo "::error::A successful migration workflow for this exact commit is required."
+            exit 1
+          fi
+
+      - name: Verify successful CI for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&event=push&per_page=100" \
+            > "$RUNNER_TEMP/ci-runs.json"
+          if ! jq -e --arg sha "$GITHUB_SHA" \
+            'any(.workflow_runs[]; .head_sha == $sha and .conclusion == "success")' \
+            "$RUNNER_TEMP/ci-runs.json" > /dev/null; then
+            echo "::error::A successful CI workflow for this exact commit is required."
+            exit 1
+          fi
+
+      - name: Set up Node.js for the static frontend build
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.22.0"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend for CloudFront
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Configure AWS credentials with GitHub OIDC
         uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ap-south-1
           allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
-          role-session-name: prooftest-${{ github.run_id }}
+          role-session-name: prooftest-deploy-${{ github.run_id }}
 
       - name: Log in to ECR
         id: ecr
         uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
 
-      - name: Build and publish the commit image
+      - name: Build and publish commit image
         id: image
         shell: bash
         env:
           ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
         run: |
           set -euo pipefail
-          image_uri="${ECR_REGISTRY}/${AWS_ECR_REPOSITORY}:${GITHUB_SHA}"
+          image_uri="${ECR_REGISTRY}/${AWS_ECR_REPOSITORY}:deploy-${GITHUB_SHA}-${GITHUB_RUN_ID}"
           docker build --tag "$image_uri" .
           docker push "$image_uri"
           echo "uri=$image_uri" >> "$GITHUB_OUTPUT"
 
-      - name: Register a task definition using the new image
-        id: task-definition
+      - name: Register task definition and update service
         shell: bash
-        env:
-          IMAGE_URI: ${{ steps.image.outputs.uri }}
         run: |
           set -euo pipefail
-          source_task_definition="$(mktemp)"
-          rendered_task_definition="$(mktemp)"
-          trap 'rm -f "$source_task_definition" "$rendered_task_definition"' EXIT
-
-          aws ecs describe-task-definition \
-            --task-definition "$AWS_ECS_TASK_DEFINITION" \
-            --query taskDefinition \
-            --output json > "$source_task_definition"
-
-          if ! jq -e --arg name "$AWS_ECS_CONTAINER_NAME" \
-            'any(.containerDefinitions[]; .name == $name)' \
-            "$source_task_definition" > /dev/null; then
-            echo "::error::Configured container name is not present in the ECS task definition."
-            exit 1
-          fi
-
-          jq --arg name "$AWS_ECS_CONTAINER_NAME" --arg image "$IMAGE_URI" '
-            del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
-                .compatibilities, .registeredAt, .registeredBy)
-            | (.containerDefinitions[] | select(.name == $name).image) = $image
-          ' "$source_task_definition" > "$rendered_task_definition"
-
           task_definition_arn="$(aws ecs register-task-definition \
-            --cli-input-json "file://${rendered_task_definition}" \
-            --query 'taskDefinition.taskDefinitionArn' \
-            --output text)"
-          echo "arn=$task_definition_arn" >> "$GITHUB_OUTPUT"
-
-      - name: Deploy and wait for ECS stability
-        env:
-          TASK_DEFINITION_ARN: ${{ steps.task-definition.outputs.arn }}
-        run: |
-          set -euo pipefail
+            --cli-input-json "file://${RUNNER_TEMP}/task-definition.json" \
+            --query 'taskDefinition.taskDefinitionArn' --output text)"
           aws ecs update-service \
             --cluster "$AWS_ECS_CLUSTER" \
             --service "$AWS_ECS_SERVICE" \
-            --task-definition "$TASK_DEFINITION_ARN" \
-            --query 'service.serviceArn' \
-            --output text > /dev/null
+            --task-definition "$task_definition_arn" \
+            --query 'service.serviceArn' --output text > /dev/null
           aws ecs wait services-stable \
             --cluster "$AWS_ECS_CLUSTER" \
             --services "$AWS_ECS_SERVICE"
+
+      - name: Publish frontend bundle and invalidate CloudFront
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws s3 sync frontend/dist/assets "s3://${AWS_S3_FRONTEND_BUCKET}/assets" \
+            --cache-control 'public,max-age=31536000,immutable' --only-show-errors
+          aws s3 cp frontend/dist/favicon.svg "s3://${AWS_S3_FRONTEND_BUCKET}/favicon.svg" \
+            --cache-control 'public,max-age=3600' --only-show-errors
+          aws s3 cp frontend/dist/index.html "s3://${AWS_S3_FRONTEND_BUCKET}/index.html" \
+            --cache-control 'no-cache,no-store,must-revalidate' --only-show-errors
+          aws cloudfront create-invalidation \
+            --distribution-id "$AWS_CLOUDFRONT_DISTRIBUTION_ID" \
+            --paths '/*' \
+            --query 'Invalidation.Id' --output text > /dev/null

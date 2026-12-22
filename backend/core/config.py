@@ -224,11 +224,16 @@ def _validate_database_url(value: str | None, environment: str) -> None:
     except (ArgumentError, TypeError, ValueError):
         raise SettingsConfigurationError("DATABASE_URL is missing or invalid") from None
     production = environment.casefold() in {"prod", "production"}
+    verified_rds_tls = (
+        parsed.query.get("sslmode") == "verify-full"
+        and parsed.query.get("sslrootcert") == "/etc/ssl/certs/rds-global-bundle.pem"
+    )
     if (
         backend not in {"postgresql", "sqlite"}
         or not supported_driver
         or not parsed.database
         or (production and (backend != "postgresql" or not parsed.host))
+        or (production and not verified_rds_tls)
     ):
         raise SettingsConfigurationError("DATABASE_URL is missing or invalid")
 

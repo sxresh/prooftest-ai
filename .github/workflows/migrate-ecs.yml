@@ -1,0 +1,160 @@
+name: Run ECS Alembic migration (manual, gated)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_migration:
+        description: Confirm the one-off production database migration for this commit
+        type: boolean
+        required: true
+        default: false
+      backup_verified:
+        description: Confirm a current database backup and tested restore path
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-ecs-migration
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: >-
+      ${{
+        github.ref == 'refs/heads/main' &&
+        inputs.confirm_migration &&
+        inputs.backup_verified &&
+        vars.AWS_MIGRATION_ENABLED == 'true'
+      }}
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ap-south-1
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      AWS_MIGRATION_ROLE_ARN: ${{ vars.AWS_MIGRATION_ROLE_ARN }}
+      AWS_ECR_REPOSITORY: ${{ vars.AWS_ECR_REPOSITORY }}
+      AWS_ECS_CLUSTER: ${{ vars.AWS_ECS_CLUSTER }}
+      AWS_ECS_TASK_DEFINITION: ${{ vars.AWS_ECS_TASK_DEFINITION }}
+      AWS_ECS_CONTAINER_NAME: ${{ vars.AWS_ECS_CONTAINER_NAME }}
+      AWS_ECS_EXECUTION_ROLE_ARN: ${{ vars.AWS_MIGRATION_EXECUTION_ROLE_ARN }}
+      AWS_CLOUDWATCH_LOG_GROUP: ${{ vars.AWS_CLOUDWATCH_LOG_GROUP }}
+      AWS_ECS_SUBNETS: ${{ vars.AWS_ECS_SUBNETS }}
+      AWS_ECS_SECURITY_GROUPS: ${{ vars.AWS_ECS_SECURITY_GROUPS }}
+      AWS_SECRET_DATABASE_URL_ARN: ${{ vars.AWS_SECRET_DATABASE_URL_ARN }}
+      AWS_SECRET_PKCE_FERNET_KEYS_ARN: ${{ vars.AWS_SECRET_PKCE_FERNET_KEYS_ARN }}
+      AWS_SECRET_CSRF_KEYS_JSON_ARN: ${{ vars.AWS_SECRET_CSRF_KEYS_JSON_ARN }}
+      PROOFTEST_FRONTEND_ORIGINS: ${{ vars.PROOFTEST_FRONTEND_ORIGINS }}
+      PROOFTEST_CSRF_CURRENT_KEY_ID: ${{ vars.PROOFTEST_CSRF_CURRENT_KEY_ID }}
+      PROOFTEST_CSRF_PREVIOUS_VALID_UNTIL_JSON: ${{ vars.PROOFTEST_CSRF_PREVIOUS_VALID_UNTIL_JSON || '{}' }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python for task definition validation
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Validate settings and render migration task definition before AWS access
+        env:
+          AWS_IMAGE_URI: ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.ap-south-1.amazonaws.com/${{ vars.AWS_ECR_REPOSITORY }}:migrate-${{ github.sha }}-${{ github.run_id }}
+        run: python scripts/render_ecs_task_definition.py --migration --output "$RUNNER_TEMP/task-definition.json"
+
+      - name: Validate migration network and target
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in AWS_MIGRATION_ROLE_ARN AWS_ECS_CLUSTER AWS_ECS_SUBNETS AWS_ECS_SECURITY_GROUPS; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Required migration setting ${name} is missing."
+              exit 1
+            fi
+          done
+
+      - name: Verify successful CI for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&event=push&per_page=100" \
+            > "$RUNNER_TEMP/ci-runs.json"
+          if ! jq -e --arg sha "$GITHUB_SHA" \
+            'any(.workflow_runs[]; .head_sha == $sha and .conclusion == "success")' \
+            "$RUNNER_TEMP/ci-runs.json" > /dev/null; then
+            echo "::error::A successful CI workflow for this exact commit is required."
+            exit 1
+          fi
+
+      - name: Configure AWS credentials with migration role
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_MIGRATION_ROLE_ARN }}
+          aws-region: ap-south-1
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          role-session-name: prooftest-migrate-${{ github.run_id }}
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+
+      - name: Build and publish migration image
+        id: image
+        shell: bash
+        env:
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          set -euo pipefail
+          image_uri="${ECR_REGISTRY}/${AWS_ECR_REPOSITORY}:migrate-${GITHUB_SHA}-${GITHUB_RUN_ID}"
+          docker build --tag "$image_uri" .
+          docker push "$image_uri"
+          echo "uri=$image_uri" >> "$GITHUB_OUTPUT"
+
+      - name: Run one-off Alembic migration task
+        shell: bash
+        run: |
+          set -euo pipefail
+          task_definition_arn="$(aws ecs register-task-definition \
+            --cli-input-json "file://${RUNNER_TEMP}/task-definition.json" \
+            --query 'taskDefinition.taskDefinitionArn' --output text)"
+          subnets="$(jq -Rn --arg value "$AWS_ECS_SUBNETS" '$value | split(",") | map(gsub("^\\s+|\\s+$"; ""))')"
+          security_groups="$(jq -Rn --arg value "$AWS_ECS_SECURITY_GROUPS" '$value | split(",") | map(gsub("^\\s+|\\s+$"; ""))')"
+          if jq -e 'length == 0 or any(.[]; length == 0)' <<< "$subnets" > /dev/null || \
+             jq -e 'length == 0 or any(.[]; length == 0)' <<< "$security_groups" > /dev/null; then
+            echo "::error::Private ECS subnets and security groups are required."
+            exit 1
+          fi
+          network="$(jq -cn --argjson subnets "$subnets" --argjson groups "$security_groups" \
+            '{awsvpcConfiguration:{subnets:$subnets,securityGroups:$groups,assignPublicIp:"DISABLED"}}')"
+          overrides="$(jq -cn --arg name "$AWS_ECS_CONTAINER_NAME" \
+            '{containerOverrides:[{name:$name,command:["python","-m","alembic","-c","/app/alembic.ini","upgrade","head"]}]}')"
+          task_arn="$(aws ecs run-task \
+            --cluster "$AWS_ECS_CLUSTER" \
+            --task-definition "$task_definition_arn" \
+            --launch-type FARGATE \
+            --network-configuration "$network" \
+            --overrides "$overrides" \
+            --query 'tasks[0].taskArn' --output text)"
+          if [[ -z "$task_arn" || "$task_arn" == "None" ]]; then
+            echo "::error::ECS did not start the migration task."
+            exit 1
+          fi
+          aws ecs wait tasks-stopped --cluster "$AWS_ECS_CLUSTER" --tasks "$task_arn"
+          aws ecs describe-tasks --cluster "$AWS_ECS_CLUSTER" --tasks "$task_arn" \
+            --output json > "$RUNNER_TEMP/migration-task.json"
+          exit_code="$(jq -r --arg name "$AWS_ECS_CONTAINER_NAME" \
+            '[.tasks[0].containers[] | select(.name == $name).exitCode][0] // empty' \
+            "$RUNNER_TEMP/migration-task.json")"
+          if [[ "$exit_code" != "0" ]]; then
+            echo "::error::The one-off Alembic migration task did not exit successfully."
+            exit 1
+          fi

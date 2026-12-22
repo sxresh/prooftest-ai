@@ -113,3 +113,44 @@ jobs:
 
       - name: Build Docker image without publishing
         run: docker build --tag "prooftest-ai:${GITHUB_SHA}" .
+
+      - name: Smoke-test backend container health and readiness
+        shell: bash
+        env:
+          DATABASE_URL: "sqlite+pysqlite:////tmp/prooftest-ci-smoke.sqlite"
+          PROOFTEST_ENVIRONMENT: test
+          PROOFTEST_FRONTEND_ORIGINS: http://localhost:5173
+          PROOFTEST_PKCE_FERNET_KEYS: MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=
+          PROOFTEST_CSRF_CURRENT_KEY_ID: ci
+          PROOFTEST_CSRF_KEYS_JSON: '{"ci":"Y2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2M"}'
+          GOOGLE_OIDC_CLIENT_ID: ci-client.apps.googleusercontent.com
+          GOOGLE_OIDC_CLIENT_SECRET: ci-only-placeholder
+          GOOGLE_OIDC_REDIRECT_URI: http://localhost:8000/auth/callback
+        run: |
+          set -euo pipefail
+          container_name=prooftest-ci-container-smoke
+          cleanup() { docker rm --force "$container_name" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run --detach --rm --name "$container_name" \
+            --publish 127.0.0.1:8000:8000 \
+            --env DATABASE_URL \
+            --env PROOFTEST_ENVIRONMENT \
+            --env PROOFTEST_FRONTEND_ORIGINS \
+            --env PROOFTEST_PKCE_FERNET_KEYS \
+            --env PROOFTEST_CSRF_CURRENT_KEY_ID \
+            --env PROOFTEST_CSRF_KEYS_JSON \
+            --env GOOGLE_OIDC_CLIENT_ID \
+            --env GOOGLE_OIDC_CLIENT_SECRET \
+            --env GOOGLE_OIDC_REDIRECT_URI \
+            "prooftest-ai:${GITHUB_SHA}"
+          for attempt in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:8000/health >/dev/null && \
+               curl --fail --silent http://127.0.0.1:8000/ready >/dev/null; then
+              echo "Container liveness and database readiness checks passed."
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$container_name"
+          echo "::error::Container did not become healthy and ready within 30 seconds."
+          exit 1
