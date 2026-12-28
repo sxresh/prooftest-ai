@@ -8,7 +8,11 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 
-from backend.api.dependencies import AuthenticatedPrincipal, get_authenticated_principal
+from backend.api.dependencies import (
+    AuthenticatedPrincipal,
+    SessionActivityRoute,
+    get_authenticated_principal,
+)
 from backend.api.schemas import APIErrorResponse
 from backend.persistence.analyses import AnalysisRepository
 from backend.reports.export_schema import build_analysis_report
@@ -21,7 +25,9 @@ from backend.reports.json_export import (
 from backend.reports.pdf_export import generate_pdf_report
 from backend.reports.sarif_export import build_sarif_report
 
-router = APIRouter(prefix="/api/v1/analyses", tags=["analysis-reports"])
+router = APIRouter(
+    prefix="/api/v1/analyses", tags=["analysis-reports"], route_class=SessionActivityRoute
+)
 MAX_REPORT_BYTES = 5 * 1024 * 1024
 
 

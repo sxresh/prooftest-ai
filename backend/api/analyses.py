@@ -25,6 +25,7 @@ from backend.analysis_engine import (
 from backend.api.dependencies import (
     SESSION_COOKIE_NAME,
     AuthenticatedPrincipal,
+    SessionActivityRoute,
     get_authenticated_principal,
     require_frontend_origin,
 )
@@ -53,7 +54,7 @@ from backend.persistence.models import Analysis, Finding
 ANALYSIS_PATH = "/api/v1/analyses"
 MAX_REQUEST_BODY_BYTES = 320 * 1024
 API_OPERATION_TIMEOUT_SECONDS = 20.0
-router = APIRouter(prefix="/api/v1/analyses", tags=["analyses"])
+router = APIRouter(prefix="/api/v1/analyses", tags=["analyses"], route_class=SessionActivityRoute)
 logger = logging.getLogger(__name__)
 
 DiagnosticStage = Literal[

@@ -2,13 +2,40 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from uuid import UUID
 
-from fastapi import Depends, Request
+from fastapi import Depends, Request, Response
+from fastapi.routing import APIRoute
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.concurrency import run_in_threadpool
 
 SESSION_COOKIE_NAME = "__Host-pt_session"
+
+
+class SessionActivityRoute(APIRoute):
+    """Renew only after authorization, request checks and response validation succeed."""
+
+    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            response = await handler(request)
+            if 200 <= response.status_code < 300:
+                try:
+                    await run_in_threadpool(
+                        request.app.state.auth_runtime.sessions.validate_session,
+                        request.cookies.get(SESSION_COOKIE_NAME, ""),
+                        touch=True,
+                    )
+                except SQLAlchemyError:
+                    # A completed write must not appear to have failed and invite a retry.
+                    logging.getLogger(__name__).warning("Session idle renewal failed")
+            return response
+
+        return handle
 
 
 @dataclass(frozen=True)

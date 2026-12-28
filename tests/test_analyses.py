@@ -34,6 +34,7 @@ from backend.persistence.analyses import (
 )
 from backend.persistence.models import AIUsageCall, Analysis, Base, Suggestion, User
 from backend.persistence.models import Finding as FindingRecord
+from backend.persistence.models import Session as SessionRecord
 from backend.persistence.retention import AuthenticationRetentionRepository
 from backend.security.tokens import CSRFKeyRing
 
@@ -1261,6 +1262,62 @@ def test_delete_expired_completed_is_allowed_but_processing_claim_is_not(
     _assert_error(processing_delete, 404, "analysis_not_found")
     with app.state.auth_runtime.session_factory() as db:
         assert db.get(Analysis, claim.id).status == "processing"
+
+
+def test_renewal_storage_error_preserves_completed_write(analysis_client, monkeypatch, caplog):
+    client, app, _ = analysis_client
+    sessions = app.state.auth_runtime.sessions
+    validate = sessions.validate_session
+
+    def fail_renewal(token, *, touch=True):
+        if touch:
+            raise SQLAlchemyError("sensitive database details")
+        return validate(token, touch=False)
+
+    monkeypatch.setattr(sessions, "validate_session", fail_renewal)
+    monkeypatch.setattr("backend.api.analyses.analyze_source", lambda *_args: _valid_result())
+    assert _post(client).status_code == 201
+    assert "Session idle renewal failed" in caplog.text
+    assert "sensitive database details" not in caplog.text
+
+
+def test_idle_renewal_only_after_successful_activity(analysis_client, monkeypatch) -> None:
+    client, app, _ = analysis_client
+    runtime = app.state.auth_runtime
+    monkeypatch.setattr("backend.api.analyses.analyze_source", lambda *_args: _valid_result())
+    now = datetime.now(UTC) + timedelta(minutes=20)
+    monkeypatch.setattr(runtime.sessions, "_clock", lambda: now)
+
+    def expiry():
+        with runtime.session_factory() as db:
+            return db.scalar(select(SessionRecord.expires_at)).replace(tzinfo=UTC)
+
+    original = expiry()
+    headers = _analysis_security_headers(client)
+    assert expiry() == original
+    base = "/api/v1/analyses"
+    assert _post(client, include_security=False, headers={"Origin": ORIGIN}).status_code == 403
+    assert _post(client, {}).status_code == 422
+    assert expiry() == original
+    created = _post(client)
+    assert created.status_code == 201
+    assert expiry() == now + timedelta(minutes=30)
+    detail = f"{base}/{created.json()['analysis_id']}"
+    for path in (base, detail, f"{detail}/reports/json"):
+        now += timedelta(minutes=12)
+        assert client.get(path).status_code == 200
+        assert expiry() == now + timedelta(minutes=30)
+    now += timedelta(minutes=1)
+    assert client.delete(detail, headers=headers).status_code == 204
+    last = expiry()
+    assert last == now + timedelta(minutes=30)
+    now += timedelta(minutes=1)
+    assert client.get(detail).status_code == 404
+    assert client.get(f"{detail}/reports/json").status_code == 404
+    assert expiry() == last
+    now = last
+    assert client.get(base).status_code == 401
+    assert expiry() == last
 
 
 def test_delete_requires_exact_origin_and_valid_csrf(analysis_client, monkeypatch) -> None:
