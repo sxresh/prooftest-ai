@@ -1,5 +1,6 @@
 ﻿# Assumptions
 
+- Session activity is measured at successful response creation for authenticated analysis and report routes. If renewal storage fails after a completed operation, preserve the response and log a generic warning.
 - The repository is an active project, not an empty scaffold; existing implementation and user changes must be preserved.
 - Stack and commands were taken from the existing Python project manifest, Vite package scripts, frontend README, and prior verified project reports.
 - The backend development command `python -m uvicorn backend.api.app:app --host localhost --port 8000` is a candidate inferred from the app entry point and Uvicorn dependency; it has not been validated here as the current local startup procedure.

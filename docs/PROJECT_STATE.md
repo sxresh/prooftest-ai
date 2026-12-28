@@ -1,16 +1,18 @@
 # ProofTest AI Project State
 
-**Updated:** 2026-12-21<br>
+**Updated:** 2026-12-28<br>
 **Branch:** `feature/ast-analysis-engine`<br>
-**HEAD:** `5ca9660 feat: enforce analysis quotas and retain failed attempts`
+**Base commit:** `e2cca6f` plus local session renewal changes
 
 ## Current checkpoint
 
-The core local MVP is implemented: authenticated single-file static Python analysis, analysis history/detail/deletion, and four report formats. The full local authenticated Playwright runner has completed successfully using synthetic users and sessions. This does not verify the real Google OAuth callback.
+The local MVP supports authenticated single-file static Python analysis, owner-scoped history, detail, deletion and JSON, SARIF, HTML and PDF reports. The [testing report](TESTING_REPORT.md) records 714 passing checks across four local suites. The December 22 CI run predates the renewal changes.
 
-Retention timestamps and read-time expiry checks exist, but scheduled physical deletion and backup deletion behavior remain pending. Production secret delivery, deployment architecture, monitoring, rollback, and incident-response ownership are also pending. **This project is not production-ready.**
+Successful analysis and report requests extend the 30-minute idle window up to the 12-hour absolute limit. The app runs bounded retention cleanup while running. Backup deletion timing remains unresolved.
 
-The remaining immediate verification is a controlled real Google OAuth callback check. The synthetic E2E run does not replace that provider-level verification.
+The user reported no Google sign-in issues during a temporary in-memory setup. A provider callback with persistent PostgreSQL storage remains unconfirmed. The test database on port 5433 passed schema preflight. The normal application database connection on port 5432 timed out.
+
+**This project is not production-ready.**
 
 ## Historical checkpoint (2026-11-15)
 

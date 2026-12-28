@@ -1,5 +1,46 @@
 # Testing Report
 
+## Local verification on 2026-12-28
+
+Base commit `e2cca6f` with local session renewal changes. All four runs exited successfully.
+
+| Suite | Passed | Evidence |
+|---|---:|---|
+| Backend excluding the two PostgreSQL modules | 545 | 21.68 s, including Windows PDF tests. One Starlette TestClient deprecation warning. |
+| PostgreSQL test modules | 22 | 3.36 s, dedicated `prooftest_test` on loopback port 5433 at `20261221_0003`. |
+| Frontend | 141 | Zero failures or skips. TypeScript and production build passed separately. |
+| Chromium Playwright | 6 | Successful suite exit, schema preflight and cleanup verified. Six scenarios in the spec. |
+| **Total** | **714** | Separate local runs. No additional count for the overlapping 300-test focused run. |
+
+Ruff lint and format checks passed for backend and tests. The production build used an isolated output directory. No migrations were run. The [December 22 CI run](https://github.com/sxresh/prooftest-ai/actions/runs/51064769550) verified the base commit including Docker build, liveness and database readiness.
+
+### Session renewal review
+
+The regression test first reproduced unchanged expiry after a successful submission. With a controlled clock it then verified renewal on create, history, detail, JSON download and deletion, rejection at expiry, and unchanged expiry after CSRF bootstrap, denied writes, validation errors and missing resources. A second test verifies that a renewal storage error preserves a completed write and logs a generic warning.
+
+The route wrapper revalidates the session after a 2xx response is built. The service guards against revocation, expiry and shortening a later expiry. Each success adds a database transaction. Renewal is best effort, so an outage may leave the earlier deadline in effect. Keep future public or background polling routes outside these routers unless they should extend idle time.
+
+Playwright covered login redirects, dashboard and workspace, analysis and report downloads, CSRF and ownership, expired sessions and logout. It used generated sessions. The controlled-clock API test provides the rolling-expiry evidence. The user reported successful manual sign-in with temporary storage. Persistent Google login remains unverified.
+
+### Commands from the repository root (PowerShell)
+
+Use the project virtual environment and configure the dedicated test URL only for the PostgreSQL test process. The browser runner prompts separately.
+
+```powershell
+python -m pytest -q --tb=short --ignore=tests/test_analyses_postgres.py --ignore=tests/test_oidc_transactions_postgres.py --basetemp (Join-Path $env:TEMP ("prooftest-regression-"+[guid]::NewGuid()))
+python -m pytest -q --tb=no --show-capture=no tests/test_analyses_postgres.py tests/test_oidc_transactions_postgres.py
+ruff check backend tests
+ruff format --check backend tests
+Push-Location frontend
+npm test
+npm run typecheck
+npm run build -- --outDir (Join-Path $env:TEMP ("prooftest-build-"+[guid]::NewGuid()))
+Pop-Location
+python -m scripts.run_playwright_e2e
+```
+
+## Historical audit
+
 **Date:** 2026-11-15<br>
 **Scope:** Read-only project audit and local M12 verification. No application code was changed during this audit.
 
