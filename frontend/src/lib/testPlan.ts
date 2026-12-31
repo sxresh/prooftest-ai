@@ -27,34 +27,31 @@ export function generateCases(brief: string, source: string): Scenario[] {
       add(requirement, "Example", example[1].trim(), example[2].trim());
       continue;
     }
-    const threshold =
-      /(?:above|below|exceeds?|at least|at most|greater than|less than|[<>]=?)\s*(-?\d+(?:\.\d+)?)(?![\d.])/i.exec(
-        requirement,
-      );
-    if (
-      threshold &&
-      Number.isSafeInteger(Number(threshold[1])) &&
-      Math.abs(Number(threshold[1])) < Number.MAX_SAFE_INTEGER
-    ) {
-      const n = Number(threshold[1]);
-      for (const x of [n - 1, n, n + 1])
-        add(requirement, "Boundary", String(x), "Specify the expected result");
-    } else if (/\b(invalid|negative|empty|zero)\b/i.test(requirement)) {
-      const value = /\bnegative\b/i.test(requirement)
-        ? "-1"
-        : /\bzero\b/i.test(requirement)
-          ? "0"
-          : /\bempty\b/i.test(requirement)
-            ? '""'
-            : "invalid input";
-      add(requirement, "Edge case", value, requirement);
-    } else
-      add(
-        requirement,
-        "Behavior",
-        "Supply a representative input",
-        requirement,
-      );
+    // Candidate inputs only. A business rule never supplies an output by itself.
+    const before=scenarios.length;
+    const points=new Set<number>();
+    function around(raw:string){
+      if(!/^-?\d+$/.test(raw))return;
+      const n=Number(raw);
+      if(Number.isSafeInteger(n)&&Math.abs(n)<Number.MAX_SAFE_INTEGER){
+        for(const v of [n-1,n,n+1])points.add(v);
+      }
+    }
+    const range=/\b(?:between|from)\s+(-?\d+)\s+(?:and|to)\s+(-?\d+)(?!\d|\.\d|,\d)/i.exec(requirement);
+    if(range){around(range[1]);around(range[2]);}
+    const thresholds=/(?:\b(?:above|below|exceeds?|at least|at most|greater than|less than|minimum|maximum|min|max|limit)(?:\s+(?:balance|value|of|is|amount|age)){0,3}|[<>]=?)\s*[:=]?\s*[₹$€]?\s*(-?\d+)(?!\d|\.\d|,\d)/gi;
+    for(const match of requirement.matchAll(thresholds)){
+      if(points.size>=6)break;
+      around(match[1]);
+    }
+    for(const x of points)add(requirement,"Boundary",String(x),"Specify the expected result");
+    for(const [pattern,value] of [[/\bnegative\b/i,"-1"],[/\bzero\b/i,"0"],[/\bempty\b/i,'""']] as const){
+      if(pattern.test(requirement)&&!points.has(Number(value)))add(requirement,"Edge case",value,requirement);
+    }
+    if(scenarios.length===before){
+      if(/\binvalid\b/i.test(requirement))add(requirement,"Edge case","invalid input",requirement);
+      else add(requirement,"Behavior","Supply a representative input",requirement);
+    }
   }
   if (!scenarios.length && !brief.trim()) {
     const match = /\b([a-z_]\w*)\s*(?:<=?|>=?)\s*(-?\d+)\b(?!\.)/i.exec(source);

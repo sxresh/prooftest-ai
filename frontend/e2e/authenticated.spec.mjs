@@ -133,7 +133,7 @@ test("authenticated dashboard, workspace, and empty history load", async ({ page
   );
   await page.goto("/app");
   await csrfResponse;
-  await expect(page.getByRole("heading", { name: "Code analysis" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Check your code" })).toBeVisible();
   await expect(page.getByRole("link", { name: /new analysis/i }).first()).toBeVisible();
 
   await page.getByRole("link", { name: /view history/i }).click();
@@ -180,10 +180,13 @@ test("analysis, history detail, and all persisted report downloads work", async 
   expect(JSON.stringify(analysis)).not.toContain(sourceSentinel);
   expect(JSON.stringify(analysis)).not.toContain(literalSentinel);
   await expect(page.getByRole("heading", { name: filename })).toBeVisible();
-  await page.getByRole("button", { name: "View findings" }).click();
+  await page.getByRole("button", { name: "View results" }).click();
   await expect(page.getByRole("heading", { name: filename })).toBeVisible();
+  await page.getByRole("button",{name:/^Problems \(/}).click();
+  await expect(page.getByRole("region",{name:/Problems/})).toBeVisible();
+  await page.getByRole("button",{name:"Report",exact:true}).click();
   await expect(page.getByRole("region", { name: "Analysis summary" })).toBeVisible();
-  await expect(page.getByRole("region", { name: "Findings" })).toBeVisible();
+
 
   const reports = [
     { label: "JSON", format: "json", extension: ".json", mediaType: "application/json" },
@@ -291,7 +294,7 @@ test("logout revokes the session and the old session cannot be reused", async ({
   const bundle = await provisionedSession();
   await setSessionCookie(context, bundle.owner);
   await page.goto("/app");
-  await expect(page.getByRole("heading", { name: "Code analysis" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Check your code" })).toBeVisible();
   await page.getByRole("button", { name: "Sign out" }).first().click();
   await expect(page).toHaveURL(/\/login\?logged_out=1$/);
   await expect(page.getByRole("status")).toContainText("signed out securely");
@@ -316,13 +319,17 @@ async function checkUpload(page) {
     name:"review.js",mimeType:"text/javascript",buffer:Buffer.from(input),
   });
   await submit("Analyze JavaScript");
-  await page.getByRole("button",{name:"View findings"}).click();
+  await page.getByRole("button",{name:"View results"}).click();
+  await page.getByRole("button",{name:/^Problems \(/}).click();
   await page.locator(".pt-explain summary").click();
   await expect(page.locator(".pt-explain p")).toContainText("Loose equality");
   await expect(page.locator(".pt-explain pre")).toContainText("===");
+  await page.getByRole("button",{name:"Code",exact:true}).click();
+  await page.getByText("Preview suggested edits").click();
+  await page.getByText("Show editor").click();
   await expect(page.getByLabel("Code draft")).toHaveValue("const same = a === b;");
-  await submit("Recheck draft");
-  await expect(page.getByText(/0 remaining findings/)).toBeVisible();
+  await submit("Check code again");
+  await expect(page.getByText(/0 remaining issues/)).toBeVisible();
   for (const label of ["Download review.fixed.js","Download code PDF"]) {
     const pending = page.waitForEvent("download");
     await page.getByRole("button",{name:label}).click();
@@ -334,6 +341,7 @@ async function checkUpload(page) {
     else expect(body.toString()).toBe("const same = a === b;");
   }
 
+  await page.getByRole("button",{name:"Report",exact:true}).click();
   const saved = page.waitForEvent("download");
   await page.getByRole("button",{name:"Download JSON report"}).click();
   expect((await saved).suggestedFilename()).toMatch(/\.json$/);

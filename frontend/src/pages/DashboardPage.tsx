@@ -37,8 +37,8 @@ export function DashboardPage() {
       <header className="dashboard-heading">
         <div>
           <p className="eyebrow">PERSONAL WORKSPACE <span className="heading-separator">/</span> OVERVIEW</p>
-          <h1>Code analysis</h1>
-          <p>Inspect a file, review a ZIP or pick up a recent report.</p>
+          <h1>Check your code</h1>
+          <p>Find problems, test your examples and compare fixes.</p>
         </div>
         <Link className="button button-orange dashboard-action" to="/app/new-analysis">
           <FileCode2 aria-hidden="true" size={16} /> New analysis <ArrowUpRight aria-hidden="true" size={15} />
@@ -46,13 +46,14 @@ export function DashboardPage() {
       </header>
 
       {recent.status==="ready" && <div className="studio-stats">
-        <article><span>Recent analyses · last five</span><strong>{recent.items.length}</strong></article>
-        <article><span>Findings in these reports</span><strong>{recent.items.reduce((sum,item)=>sum+item.finding_count,0)}</strong></article>
-        <article><span>Languages in these reports</span><strong>{new Set(recent.items.map(item=>language(item.filename)).filter(Boolean)).size}</strong></article>
+        <article><span>Recent checks · last 5</span><strong>{recent.items.length}</strong></article>
+        <article><span>Issues reported</span><strong>{recent.items.reduce((sum,item)=>sum+item.finding_count,0)}</strong></article>
+        <article><span>Languages</span><strong>{new Set(recent.items.map(item=>language(item.filename)).filter(Boolean)).size}</strong></article>
       </div>}
+      <div className="quick-start"><div><strong>Try a guided example</strong><p>Check a discount calculation, then test the price at the cutoff.</p></div><Link to="/app/new-analysis?sample=repair">Open Python example →</Link></div>
       <section aria-labelledby="recent-analyses-title" className="dashboard-recent">
         <div className="dashboard-section-heading">
-          <div><p className="eyebrow">YOUR WORKSPACE</p><h2 id="recent-analyses-title">Recent analyses</h2></div>
+          <div><p className="eyebrow">HISTORY</p><h2 id="recent-analyses-title">Recent analyses</h2></div>
           <Link className="dashboard-view-all" to="/app/history">View history <ArrowRight aria-hidden="true" size={15} /></Link>
         </div>
 
@@ -78,7 +79,7 @@ export function DashboardPage() {
               <Link className="dashboard-recent-row" key={item.analysis_id} to={`/app/history/${encodeURIComponent(item.analysis_id)}`}>
                 <span className="dashboard-file-icon"><FileCode2 aria-hidden="true" size={17} /></span>
                 <span className="dashboard-recent-name"><strong>{item.filename}</strong><small>{historyDateLabel(item.completed_at)}</small></span>
-                <span className="dashboard-finding-count">{item.finding_count} {item.finding_count === 1 ? "finding" : "findings"}</span>
+                <span className="dashboard-finding-count">{item.finding_count} {item.finding_count === 1 ? "issue" : "issues"}</span>
                 <ArrowRight aria-hidden="true" className="dashboard-row-arrow" size={15} />
               </Link>
             ))}
@@ -112,7 +113,7 @@ export function SettingsPage() {
     </section>
     <Link className="settings-back-link" to="/app/account">My account</Link>
     <section aria-labelledby="account-section-title" className="settings-section settings-account-section">
-      <div><h2 id="account-section-title">Account and security</h2><p>Sign-in uses Google OIDC. Session security and analysis ownership are enforced by the backend.</p></div>
+      <div><h2 id="account-section-title">Account and security</h2><p>Sign in with Google. Your reports are private to your account.</p></div>
       <div className="settings-info"><span><ShieldCheck aria-hidden="true" size={16} /> Server-managed session</span><span><Braces aria-hidden="true" size={16} /> Static analysis by default</span></div>
     </section>
     <Link className="settings-back-link" to="/app"><ArrowRight aria-hidden="true" size={15} /> Back to overview</Link>

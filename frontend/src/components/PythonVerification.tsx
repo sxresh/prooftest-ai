@@ -1,5 +1,5 @@
 import { repairPython, withSandboxAdmission, type Progress } from "../lib/autoRepair";
-import { useState, useLayoutEffect, useRef } from "react";
+import { useMemo, useState, useLayoutEffect, useRef } from "react";
 import {
   ApiRequestError,
   runPythonTests,
@@ -7,14 +7,21 @@ import {
 } from "../lib/api";
 import { saveReportBlob } from "../lib/reportDownloads";
 
+import {buildPlan, behaviorRules, describeFailure, emptyRow, evidence, planWarning, type Evidence} from "../lib/verification";
+import { compareText } from "../lib/testPlan";
+
+export type TestSummary = {
+  evidence:Evidence; before:Evidence; running:boolean; activity:string; count:number; passed:number; total:number;
+  code:string; improved:boolean; baseline:number; extension:string;
+};
 export function PythonVerification({
+  source, onSummary,
   onPdf,
   extension = "py", label = "Python",
   analysisId,
   csrf,
   draft,
   requirements = "",
-  examples,
 }: {
   onPdf?: (code:string,score:string)=>void;
   extension?: string; label?: string;
@@ -22,15 +29,15 @@ export function PythonVerification({
   csrf: string;
   draft: string;
   requirements?: string;
-  examples: { input: string; expected: string }[];
+  source:string; onSummary:(summary:TestSummary)=>void;
 }) {
-  const [rows, setRows] = useState(() =>
-    examples.length
-      ? examples
-          .slice(0, 5)
-          .map((x) => ({ stdin: x.input, expected: x.expected }))
-      : [{ stdin: "", expected: "" }],
-  );
+  const [plan,setPlan]=useState(()=>buildPlan(requirements,source));
+  const rules=useMemo(()=>behaviorRules(requirements),[requirements]);
+  const warning=planWarning(plan);
+  const [initial,setInitial]=useState<PythonOutcome[]>([]);
+  const [initialDigest,setInitialDigest]=useState("");
+  const caseNumbers=plan.flatMap((row,i)=>row.selected?[i+1]:[]);
+  const rows=plan.filter(c=>c.selected).map(({stdin,expected})=>({stdin,expected}));
   const [consent, setConsent] = useState(false);
   const [waiting, setWaiting] = useState("");
   const [running, setRunning] = useState(false);
@@ -50,7 +57,10 @@ export function PythonVerification({
   const [digest, setDigest] = useState("");
   useLayoutEffect(() => {
     version.current++;
+    setApprovedBrief("");
     setConsent(false);
+    setInitial([]);
+    setInitialDigest("");
     setResults([]);
     setError("");
     setDigest("");
@@ -61,21 +71,28 @@ export function PythonVerification({
     };
   }, [draft]);
   const [error, setError] = useState("");
-  function update(next: typeof rows) {
-    setRows(next);
+  function update(next: typeof plan) {
+    setPlan(next);
+    setApprovedBrief("");
+    setDigest("");
     setAuto(false);
     setProgress(null);
     setConsent(false);
+    setInitial([]);
+    setInitialDigest("");
     setResults([]);
     setError("");
   }
   async function run() {
-    if (!consent || running) return;
+    if (warning || !consent || running || !rows.length || rows.length>5) return;
     setRunning(true);
     stopped.current = false;
     setProgress(null);
+    setApprovedBrief("");
     setAuto(false);
     setConsent(false);
+    setInitial([]);
+    setInitialDigest("");
     setResults([]);
     setError("");
     const submitted = version.current;
@@ -88,6 +105,8 @@ export function PythonVerification({
       );
       setWaiting("");
       if (!answer || submitted !== version.current) return;
+      setInitial(answer.results);
+      setInitialDigest(answer.draft_sha256);
       setDigest(answer.draft_sha256);
       setResults(answer.results);
       const count = answer.results.filter((r) => r.status === "passed").length;
@@ -121,7 +140,7 @@ export function PythonVerification({
             setDigest(state.best.digest);
           },
           () => version.current === submitted && !stopped.current,
-          undefined, extension, setWaiting, approvedBrief === requirements ? requirements : "",
+          undefined, extension, setWaiting, approvedBrief === requirements ? requirements : "", requirements,caseNumbers,
         );
       }
     } catch (e) {
@@ -137,68 +156,73 @@ export function PythonVerification({
   }
   const passed = results.filter((r) => r.status === "passed").length;
   const oversize = new TextEncoder().encode(draft).length > 32768;
+  const tested = progress?.best.code ?? draft;
+  const report=useMemo(()=>evidence(requirements,source,tested,plan,results),[requirements,source,tested,plan,results]);
+  const before=useMemo(()=>evidence(requirements,source,draft,plan,initial),[requirements,source,draft,plan,initial]);
+  const activity=waiting || (repairing ? progress?.message || "Preparing a fix…" : "Running tests…");
+  useLayoutEffect(()=>{
+    onSummary({evidence:report,before,running,activity,count:rows.length,passed,total:results.length,code:tested,
+      improved:!!progress?.best.round,baseline,extension});
+  },[onSummary,report,before,running,activity,rows.length,passed,results.length,tested,progress,baseline,extension]);
   return (
     <section className="python-tests" aria-label={label+" verification"}>
-      <h3>{label} verification · isolated tests</h3>
-      <p>Read from stdin and print the expected output. {extension==="java" && "Use class Main."} {extension==="ts" && "Use CommonJS and require for Node input."}</p>
-      <p>
-        Review the current draft and confirm each case below. Each runs in a
-        fresh container with networking disabled. Use trusted samples only. Never enter secrets.
-        No packages, project files or network.
-      </p>
-      <p>
-        Enter literal stdin and expected stdout. Blank fields mean empty text.
-        Spaces matter. One final newline is optional. Up to five original input
-        =&gt; output examples prefill this separate list. Test plan edits are
-        not copied.
-      </p>
-      {rows.map((row, i) => (
-        <fieldset disabled={running} key={i}>
-          <legend>Case {i + 1}</legend>
-          {(["stdin", "expected"] as const).map((field) => (
-            <label key={field}>
-              {field === "stdin" ? "Standard input" : "Expected stdout"}
-              <textarea
-                rows={2}
-                maxLength={2000}
-                value={row[field]}
-                onChange={(e) =>
-                  update(
-                    rows.map((r, j) =>
-                      i === j ? { ...r, [field]: e.target.value } : r,
-                    ),
-                  )
-                }
-              />
-            </label>
-          ))}
-          {rows.length > 1 && (
-            <button
-              type="button"
-              className="studio-toggle"
-              onClick={() => update(rows.filter((_, j) => i !== j))}
-            >
-              Remove case {i + 1}
-            </button>
-          )}
+      <div className="case-heading">
+        <h3>Test cases · {rows.length} selected</h3>
+        <button type="button" className="studio-toggle" onClick={()=>document.getElementById("test-options")?.focus()}>Go to run options ↓</button>
+      </div>
+      <p>Choose up to five. Review inputs and expected outputs before running. Unchecked suggestions will not run.</p>
+      <p>{progress?.best.round?"Showing the best updated code. A new run starts from your working copy.":draft===source?"Using the original code.":"Using the edited code."} {extension==="java" && "Use class Main."} {extension==="ts" && "Use CommonJS and require for Node input."}</p>
+      {rules.length>0 && <p>Link each example to the rule it checks. Review suggested links before running. Add a custom test for any missing rule.</p>}
+      {plan.map((row,i)=>{
+        const index=plan.slice(0,i).filter(c=>c.selected).length;
+        const outcome=row.selected?results[index]:undefined;
+        const edit=(patch:Partial<typeof row>)=>update(plan.map((c,j)=>j===i?{...c,...patch}:c));
+        return <fieldset disabled={running} key={i} className="case-row">
+          <legend><label><input type="checkbox" checked={row.selected} disabled={!row.selected&&rows.length>=5}
+            onChange={e=>edit({selected:e.target.checked})}/> Case {i+1} · {row.kind}</label></legend>
+          {!rules.length && row.note && row.kind!=="Example" && <small>{row.note}</small>}
+          {rules.length>0 && <label className="rule-select">Requirement
+            <select value={row.rule} onChange={e=>edit({rule:e.target.value})}>
+              <option value="">Standalone example</option>
+              {rules.map((rule,j)=><option key={rule} value={rule}>{j+1}. {rule}</option>)}
+            </select>
+          </label>}
+          <div className="case-grid">
+            {(["stdin","expected"] as const).map(field=><label key={field}>
+              {field==="stdin"?"Input":"Expected output"}
+              <textarea rows={2} maxLength={2000} value={row[field]} placeholder={row.selected?"Empty text":"Enter a value"}
+                onChange={e=>edit({[field]:e.target.value,allowEmpty:false})}/>
+            </label>)}
+            <div>Actual output <strong data-outcome={outcome?.status}>{outcome?.status==="mismatch"?"Failed":outcome?.status.replaceAll("_"," ") || (running&&row.selected?"Pending":"Not run")}</strong>
+              <pre>{outcome?.stdout===undefined?"—":outcome.stdout===""?"(empty)":outcome.stdout}</pre></div>
+          </div>
+          {!row.expected && <label><input type="checkbox" checked={row.allowEmpty} onChange={e=>edit({allowEmpty:e.target.checked})}/> I expect no output</label>}
+          {outcome && outcome.status!=="passed" && <aside className="failure-proof">
+            <strong>{outcome.status==="mismatch"?"Output did not match":"Test could not finish"}</strong>
+            <p>{describeFailure(outcome,row.expected)}</p>
+            <details><summary>Show exact values</summary><pre>{JSON.stringify({input:row.stdin,expected:row.expected,actual:outcome.stdout??null},null,2)}</pre></details>
+          </aside>}
+          {outcome && progress?.best.round && initial[index] && <p className="before-output">Before: {initial[index].status} {JSON.stringify(initial[index].stdout)} → Now: {outcome.status}</p>}
+          {plan.length>1 && <button type="button" className="studio-toggle" onClick={()=>update(plan.filter((_,j)=>i!==j))}>Remove case {i+1}</button>}
         </fieldset>
-      ))}
-      <button
-        type="button"
-        className="studio-toggle"
-        disabled={running || rows.length >= 5}
-        onClick={() => update([...rows, { stdin: "", expected: "" }])}
-      >
-        Add test case
-      </button>
+      })}
+      <div className="pt-tools">
+        <button type="button" className="studio-toggle" disabled={running||rows.length>=5} onClick={()=>update([...plan,{...emptyRow}])}>Add test case</button>
+        <button className="studio-toggle" onClick={()=>saveReportBlob(new Blob([JSON.stringify({version:2,cases:rows,textChecks:compareText(requirements,source,draft)},null,2)],{type:"application/json"}),"test-cases.json")} disabled={!rows.length}>Download selected tests</button>
+      </div>
+      <h3 id="test-options" tabIndex={-1}>Run options</h3>
+      {warning && <p role="alert">{warning}</p>}
+      {!rows.length && <p role="status">Select at least one case above to continue.</p>}
+      <p>Blank input means empty text. Spaces matter. One final newline is optional. Use standard input and printed output. No external packages, files or network.</p>
+      <p>The sandbox receives code and inputs. Modal processes them when enabled. Never include secrets.</p>
       <label>
         <input
           type="checkbox"
-          disabled={running}
+          disabled={running||!rows.length}
           checked={consent}
           onChange={(e) => setConsent(e.target.checked)}
         />{" "}
-        I reviewed this {label} draft and authorize execution on the configured sandbox worker for these{" "}
+        I reviewed this {label} code and agree to run it in a secure sandbox for these{" "}
         {rows.length} cases.
       </label>
       <label>
@@ -208,8 +232,8 @@ export function PythonVerification({
           checked={auto}
           onChange={(e) => { setAuto(e.target.checked); setApprovedBrief(""); }}
         />{" "}
-        Auto-repair failed cases with Gemini (optional). I am 18+ and agree to
-        share the draft, findings, test inputs, expected outputs and pass/fail
+        Auto-repair failed cases with Gemini (optional). Google may use data for training. I am 18+ and agree to
+        share the code, findings, test inputs, expected outputs and pass/fail
         statuses with Google and automatically run up to three proposed
         corrections on the sandbox worker.
       </label>
@@ -221,24 +245,24 @@ export function PythonVerification({
           Also share my requirements with Google for automatic repair.
         </label>
       )}
-      <p>
-        The worker receives source and test input. With Modal enabled, both are sent to Modal for processing. Use only non-sensitive samples. Google may use free-tier data for
-        training. Each attempt saves a static report and uses AI quota.
-        Generated Python programs cannot use imports. The original draft stays
+      {auto && <p>
+        Each attempt saves a static report and uses AI quota.
+        {extension==="py" && "Generated Python programs cannot use imports."} The original code stays
         unchanged.
-      </p>
+      </p>}
       {oversize && (
-        <p role="alert">{label} verification supports drafts up to 32 KiB.</p>
+        <p role="alert">{label} testing supports files up to 32 KiB.</p>
       )}
       <div className="pt-tools">
         <button
           className="pt-primary"
-          disabled={running || !consent || oversize || !draft.trim()}
+          disabled={running || !!warning || !rows.length || !consent || oversize || !draft.trim()}
           onClick={run}
         >
-          {running ? (waiting ? "Queued" : "Running isolated tests…") : "Run "+label+" tests"}
+          {running ? (waiting ? "Queued" : "Running tests…") : "Run "+label+" tests"}
         </button>
       </div>
+      {running && !waiting && <p role="status" className="busy-text">{activity}</p>}
       {running && waiting && (
         <div className="pt-tools">
           <span role="status">{waiting}</span>
@@ -290,7 +314,7 @@ export function PythonVerification({
       {progress && (
         <section className="repair-log">
           <h4>
-            Repair history · Original {baseline}/{rows.length}
+            Fix attempts · Before {baseline}/{rows.length}
           </h4>
           <p role="status">{progress.message}</p>
           {progress.rounds.map((r) => (
@@ -299,6 +323,9 @@ export function PythonVerification({
                 Attempt {r.round} · {r.decision}{" "}
                 {r.passed !== undefined && " · " + r.passed + "/" + rows.length}
               </summary>
+              {!!r.brokenTextRules?.length && <p className="failure-proof">Kept the previous version. Text rules that broke: {r.brokenTextRules.join(", ")}</p>}
+              {r.regressions?.length ? <p className="failure-proof">Kept the previous version. Previously passing cases that broke: {r.regressions.map(n=>caseNumbers[n-1]).join(", ")}.</p>:null}
+              {!!r.fixed?.length && <p>New passes in this attempt: {r.fixed.map(n=>caseNumbers[n-1]).join(", ")}.</p>}
               {r.explanation}
             </details>
           ))}
@@ -322,7 +349,7 @@ export function PythonVerification({
           </button>
           {onPdf && <button className="studio-toggle" onClick={()=>onPdf(progress.best.code,passed+"/"+rows.length)}>Download tested PDF</button>}
           <p>
-            Results below refer to this version. Editing clears current results.
+            Test results refer to this version. Editing clears current results.
             Download the best version before leaving.
           </p>
         </section>
@@ -330,17 +357,10 @@ export function PythonVerification({
       {error && <p role="alert">{error}</p>}
       {results.length > 0 && (
         <div role="status">
+          <p>The verification file includes inputs, outputs and requirement text. Keep it private.</p>
           <strong>
             {passed} of {results.length} cases passed
           </strong>
-          {results.map((r, i) => (
-            <article key={i}>
-              Case {i + 1} · {r.status.replaceAll("_", " ")}
-              {r.stdout !== undefined && (
-                <pre>Actual stdout: {JSON.stringify(r.stdout)}</pre>
-              )}
-            </article>
-          ))}
           <button
             className="studio-toggle"
             onClick={() =>
@@ -353,7 +373,10 @@ export function PythonVerification({
                         draft_sha256: digest,
                         best_round: progress?.best.round ?? 0,
                         baseline_passed: baseline,
-                        rounds: progress?.rounds ?? [],
+                        baseline_digest: initialDigest, baseline_results:initial,
+                        case_numbers:caseNumbers,
+                        requirement_evidence:report, before_requirements:before.rules,
+                        rounds: progress?.rounds.map(r=>({...r,regressions:r.regressions?.map(n=>caseNumbers[n-1]),fixed:r.fixed?.map(n=>caseNumbers[n-1])})) ?? [],
                         cases: rows,
                         results,
                       },

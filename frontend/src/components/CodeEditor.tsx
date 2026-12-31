@@ -115,7 +115,7 @@ export function Comparison({
         links: false,
         minimap: { enabled: false },
         originalAriaLabel: "Original source",
-        modifiedAriaLabel: "Proposed draft",
+        modifiedAriaLabel: "Suggested code",
         scrollBeyondLastLine: false,
         wordWrap: "on",
       });
@@ -142,7 +142,7 @@ export function Comparison({
   }, [source, draft, lang]);
   return (
     <section aria-label="Source comparison">
-      <p>Original (removed) → Draft (added) · Inline on narrow screens</p>
+      <p>Original (removed) → Changes (added) · Inline on narrow screens</p>
       <div className="studio-code" ref={host} />
     </section>
   );

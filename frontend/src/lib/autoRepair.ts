@@ -1,3 +1,4 @@
+import {compareText} from "./testPlan.ts";
 import {
   ApiRequestError,
   createAnalysis,
@@ -39,11 +40,14 @@ export type Round = {
   decision: string;
   passed?: number;
   explanation?: string;
+  brokenTextRules?: string[];
+  regressions?: number[];
+  fixed?: number[];
 };
 export type Progress = { best: Version; rounds: Round[]; message: string };
 const passed = (v: Version) =>
   v.results.filter((r) => r.status === "passed").length;
-export function repairExplanation(before: Version, after: Version, ai: string) {
+export function repairExplanation(before: Version, after: Version, ai: string, caseNumbers?:number[]) {
   const i = before.results.findIndex((r, index) =>
     r.status === "mismatch" && after.results[index]?.status === "passed");
   if (i < 0) return ai;
@@ -51,7 +55,7 @@ export function repairExplanation(before: Version, after: Version, ai: string) {
   const newOutput = after.results[i].stdout;
   if (oldOutput === undefined || newOutput === undefined ||
       oldOutput.length > 120 || newOutput.length > 120) return ai;
-  const observed = "Case " + (i + 1) + " output changed from " +
+  const observed = "Case " + (caseNumbers?.[i] ?? i + 1) + " output changed from " +
     JSON.stringify(oldOutput.replace(/\n$/, "")) + " to " +
     JSON.stringify(newOutput.replace(/\n$/, "")) + ", matching the expected result.";
   const source = before.code.trim();
@@ -89,8 +93,12 @@ export async function repairPython(
   extension = "py",
   queueStatus?: (message:string)=>void,
   approvedRequirements = "",
+  localRequirements = approvedRequirements,
+  caseNumbers = input.map((_,i)=>i+1),
 ) {
-  const cases = input.map((row) => ({ ...row }));
+  if (!input.length || input.length!==initial.results.length) throw Error("Incomplete baseline");
+  const cases = input.map(({stdin,expected}) => Object.freeze({stdin,expected}));
+  Object.freeze(cases);
   let best = initial;
   const rounds: Round[] = [];
   const seen = new Set([initial.code.trim()]);
@@ -171,15 +179,22 @@ export async function repairPython(
         digest: batch.draft_sha256,
         results: batch.results,
       };
+      if (candidate.results.length!==cases.length) throw Error("Incomplete retest");
+      const regressions=best.results.flatMap((r,i)=>r.status==="passed" && candidate.results[i].status!=="passed"?[i+1]:[]);
+      const fixed=best.results.flatMap((r,i)=>r.status!=="passed" && candidate.results[i].status==="passed"?[i+1]:[]);
+      const brokenTextRules=compareText(localRequirements,best.code,candidate.code)
+        .filter(c=>c.original==="Text check passed" && c.draft==="Text mismatch")
+        .map(c=>c.requirement);
       const blocked = candidate.results.some((r) => r.status === "blocked");
       const decision = blocked
         ? "Blocked by local policy"
-        : choose(best, candidate);
+        : brokenTextRules.length ? "Regression rejected" : choose(best, candidate);
       rounds.push({
         round,
         decision,
         passed: passed(candidate),
-        explanation: repairExplanation(best, candidate, review.explanation),
+        regressions, fixed, brokenTextRules,
+        explanation: repairExplanation(best, candidate, review.explanation,caseNumbers),
       });
       if (blocked) break;
       if (decision !== "Improved") {
@@ -187,7 +202,7 @@ export async function repairPython(
         continue;
       }
       best = candidate;
-      publish("Improved draft saved in this tab");
+      publish("Improved code saved in this tab");
     } catch (e) {
       rounds.push({ round, decision: "Stopped" });
       publish(

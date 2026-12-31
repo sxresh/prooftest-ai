@@ -116,3 +116,14 @@ test("verified comparison edit uses measured outputs instead of conflicting pros
   assert.match(text, /"90" to "100"/);
   assert.doesNotMatch(text, /incorrect claim/);
 });
+test("text requirement regression cannot win on a larger number of passing cases", async () => {
+ const result=await scenario("00",["11"],"py","include: initial");
+ assert.equal(result.best.round,0);
+ assert.deepEqual(result.rounds[0].brokenTextRules,["include: initial"]);
+});
+test("regression evidence preserves previously passing case IDs",async()=>{
+ const result=await scenario("100",["011"]);
+ assert.deepEqual(result.rounds[0].regressions,[1]);
+ assert.deepEqual(result.rounds[0].fixed,[2,3]);
+ assert.equal(result.best.round,0);
+});

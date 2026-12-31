@@ -1,7 +1,7 @@
 import {PythonVerification} from "./PythonVerification";
-import {generateCases} from "../lib/testPlan";
+import type {TestSummary} from "./PythonVerification";
 import {TestPlan} from "./TestPlan";
-import {lazy,Suspense,useEffect,useState} from "react";
+import {lazy,Suspense,useEffect,useState,useMemo} from "react";
 import {Link, useOutletContext} from "react-router";
 import {requestGemini,type GeminiReview,createAnalysis,type AnalysisResponse,type SessionState} from "../lib/api";
 import {language,propose,explain} from "../lib/repairs";
@@ -10,10 +10,11 @@ import {saveReportBlob} from "../lib/reportDownloads";
 
 const Comparison=lazy(()=>import("./CodeEditor").then(module=>({default:module.Comparison})));
 type Model={availability():Promise<string>;create(options:{monitor:(monitor:EventTarget)=>void}):Promise<{contextWindow?:number;measureContextUsage?:(text:string)=>Promise<number>;prompt:(text:string)=>Promise<string>;destroy:()=>void}>};
-export function RepairPanel({result,source,requirements=""}:{result:AnalysisResponse;source:string;requirements?:string}){
+export function RepairPanel({result,source,tested,tab,select,onSummary,locked,requirements=""}:{tested:string;tab:string;select:(tab:string)=>void;onSummary:(result:TestSummary)=>void;locked:boolean;result:AnalysisResponse;source:string;requirements?:string}){
  const [shareBrief,setShareBrief]=useState(false);
  const context=useOutletContext<{session:SessionState}>();
- const [draft,setDraft]=useState(()=>propose(source,result.findings));
+ const [draft,setDraft]=useState(source);
+ const suggestion=useMemo(()=>source?propose(source,result.findings):source,[source,result.findings]);
  const [review,setReview]=useState<AnalysisResponse|null>(null);
  const [busy,setBusy]=useState("");
  const [message,setMessage]=useState("");
@@ -49,7 +50,7 @@ export function RepairPanel({result,source,requirements=""}:{result:AnalysisResp
    setReview(next);
  }
  async function hostedReview(){
-   if(!cloudConsent || context.session.status!=="authenticated")return;
+   if(locked||!cloudConsent || context.session.status!=="authenticated")return;
    const answer=await requestGemini(result.analysis_id,source,context.session.csrfToken,shareBrief?requirements:undefined);
    setCloud(answer);
    setCloudConsent(false);
@@ -69,7 +70,7 @@ export function RepairPanel({result,source,requirements=""}:{result:AnalysisResp
      }
      const answer=await session.prompt(prompt);
      const block=answer.match(/```[^\n]*\n([\s\S]*?)```/);
-     setAdvice(answer.replace(block?.[0]??"","").trim()||"Review the proposed changes before applying.");
+     setAdvice(answer.replace(block?.[0]??"","").trim()||"Review the suggested code before using it.");
      const code=block?.[1]??"";
      if(code.trim() && code.trim()!==source.trim() && !validateAnalysisInput(name,code).sourceError)setCandidate(code);
      else setMessage("No distinct, usable code block was returned. Review the explanation and edit manually.");
@@ -85,55 +86,65 @@ export function RepairPanel({result,source,requirements=""}:{result:AnalysisResp
    doc.download(filename+".pdf");
  }
  const autoCheck=cloud && draft===cloud.corrected_code ? cloud.check : null;
- const status=review ? review.findings.length+" remaining findings · "+(review.findings_truncated?"Partial results":language(name)==="Python" && review.ruff_status!=="completed"?"Incomplete checks":"Static checks only") : autoCheck ? autoCheck.remaining+" remaining findings · "+(autoCheck.truncated?"Partial results":autoCheck.incomplete?"Incomplete checks":"Automatic static checks only") : "Unverified draft";
+ const status=review ? review.findings.length+" remaining issues · "+(review.findings_truncated?"Partial results":language(name)==="Python" && review.ruff_status!=="completed"?"Incomplete checks":"Static checks only") : autoCheck ? autoCheck.remaining+" remaining issues · "+(autoCheck.truncated?"Partial results":autoCheck.incomplete?"Incomplete checks":"Automatic static checks only") : "Not tested here";
  return <section className="pt-review" aria-label="Code suggestions">
-   <p className="eyebrow">SUGGESTIONS</p><h2>Review changes</h2>
-   {!source ? <p>Saved reports keep findings without source. <Link to="/app/new-analysis">Upload or paste your file again</Link> to edit it or use on-device AI.</p> : <>
-   <p>{draft===source?"No automatic changes. Use the explanations above to edit the code.":"This draft differs from your input. Review it before use."} Rechecking creates another saved analysis. Static checks cannot guarantee correct behavior.</p>
-   <div className="pt-tools"><button disabled={!!busy} onClick={()=>setOriginal(!original)}>{original?"Show draft":"Compare original"}</button><button disabled={!!busy || source===draft} onClick={()=>change(source)}>Reset</button><strong>{original?"Original · read only":status}</strong></div>
-   {original ? <Suspense fallback={<p role="status">Loading comparison…</p>}><Comparison source={source} draft={draft} lang={language(name)}/></Suspense> : <textarea aria-label="Code draft" spellCheck={false} readOnly={original||!!busy} value={original?source:draft} onChange={e=>change(e.target.value)}/> }
+   {!source ? <p>History saves the report without your code. <Link to="/app/new-analysis">Upload or paste the file again</Link> to make changes or run tests.</p> : <>
+   <div hidden={tab!=="Code"}>
+   {tested && tab==="Code" && <section className="tested-copy"><h2>Tested changes</h2>
+     <p>Compare the original file with the best test result. Editing your working copy clears the current results.</p>
+     <Suspense fallback={<p>Loading changes…</p>}><Comparison source={source} draft={tested} lang={language(name)}/></Suspense>
+     <button className="studio-toggle" disabled={!!busy||locked} onClick={()=>change(tested)}>Copy tested code into editor</button>
+   </section>}
+   <h2>Working copy</h2>
+   <p>{draft===source?"Original file. Edit a copy here or ask for a fix.":"You are working on a copy. Run tests to check your changes."}</p>
+   {suggestion!==source && draft===source && <button className="studio-toggle" disabled={locked||!!busy} onClick={()=>{change(suggestion);setOriginal(true)}}>Preview suggested edits</button>}
+   <div className="pt-tools"><button disabled={locked||!!busy} onClick={()=>setOriginal(!original)}>{original?"Show editor":"Compare original"}</button><button disabled={locked||!!busy || source===draft} onClick={()=>change(source)}>Reset</button><strong>{original?"Original · read only":status}</strong></div>
+   {original ? <Suspense fallback={<p role="status">Loading comparison…</p>}><Comparison source={source} draft={draft} lang={language(name)}/></Suspense> : <textarea aria-label="Code draft" spellCheck={false} readOnly={original||locked||!!busy} value={original?source:draft} onChange={e=>change(e.target.value)}/> }
    {!original && <div className="pt-tools">
-    <button className="pt-primary" disabled={!!busy||!draft.trim()} onClick={()=>void perform("Recheck",verify)}>Recheck draft</button>
-    <button disabled={!!busy||!draft.trim()} onClick={()=>void perform("Download",async()=>saveReportBlob(new Blob([draft],{type:"text/plain;charset=utf-8"}),file))}>Download {file}</button>
-    <button disabled={!!busy||!draft.trim()} onClick={()=>void perform("PDF",pdf)}>Download code PDF</button>
+    <button className="pt-primary" disabled={locked||!!busy||!draft.trim()} onClick={()=>void perform("Recheck",verify)}>Check code again</button>
+    <button disabled={locked||!!busy||!draft.trim()} onClick={()=>void perform("Download",async()=>saveReportBlob(new Blob([draft],{type:"text/plain;charset=utf-8"}),draft===source?name:file))}>Download {draft===source?name:file}</button>
+    <button disabled={locked||!!busy||!draft.trim()} onClick={()=>void perform("PDF",pdf)}>Download code PDF</button>
    </div>}
    {review && <div role="status">{review.findings.slice(0,10).map(f=><p key={f.finding_id}>Line {f.line_start} · {f.title} — {explain(f)[0]}</p>)}<Link to={"/app/history/"+review.analysis_id}>View recheck report</Link></div>}
-   <TestPlan source={source} draft={draft} brief={requirements}/>
+   </div>
+   <div hidden={tab!=="Tests"}>
+
    {import.meta.env.MODE === "static-preview" ? (
-     <p role="note">This preview supports static checks and downloads. Cloud repair and sandbox execution are disabled.</p>
+     <><TestPlan source={source} draft={draft} brief={requirements}/><p role="note">This preview supports static checks and downloads. Cloud repair and sandbox execution are disabled.</p></>
    ) : <>
-   {/\.(py|java|c|cpp|cc|cxx|js|mjs|ts|go)$/i.test(name) && context.session.status==="authenticated" && <PythonVerification requirements={requirements} onPdf={(code,score)=>void perform("PDF",()=>pdf(code,"Best tested version · "+score+" supplied cases passed","best-tested."+name.split(".").pop()))} key={result.analysis_id} extension={name.split(".").pop()?.toLowerCase()} label={language(name)} analysisId={result.analysis_id} csrf={context.session.csrfToken} draft={draft} examples={generateCases(requirements,source).filter(c=>c.kind==="Example")}/>}
-   <div className="pt-ai"><h3>Gemini · Cloud review</h3>
+   {/\.(py|java|c|cpp|cc|cxx|js|mjs|ts|go)$/i.test(name) && context.session.status==="authenticated" && <PythonVerification requirements={requirements} onPdf={(code,score)=>void perform("PDF",()=>pdf(code,"Best tested version · "+score+" supplied cases passed","best-tested."+name.split(".").pop()))} key={result.analysis_id} extension={name.split(".").pop()?.toLowerCase()} label={language(name)} analysisId={result.analysis_id} csrf={context.session.csrfToken} draft={draft} source={source} onSummary={onSummary}/>}
+   </>}
+   </div>
+   <div hidden={tab!=="Fix"}>
+   {import.meta.env.MODE !== "static-preview" && <div className="pt-ai"><h3>Get a suggested fix</h3>
+    <p>Ask Google Gemini to explain the original code and suggest changes. You decide whether to use them.</p>
     <p>Optional · One request per analysis · 6 KiB maximum. Google may use free-tier inputs and outputs to improve its products. Only use non-sensitive samples. Remove secrets and personal data first.</p>
     {new TextEncoder().encode(source).length>6144 ? <p>This file exceeds the cloud limit. Static checks remain available.</p> :
       !cloud ? <>
-      {requirements.trim() && <label><input type="checkbox" disabled={!!busy} checked={shareBrief}
+      {requirements.trim() && <label><input type="checkbox" disabled={locked||!!busy} checked={shareBrief}
         onChange={e=>{setShareBrief(e.target.checked);setCloudConsent(false)}}/> Also send my requirements to Google Gemini for a line-by-line review (up to 2,000 UTF-8 bytes). Remove personal data first.</label>}
-      <label><input type="checkbox" disabled={!!busy} checked={cloudConsent} onChange={e=>setCloudConsent(e.target.checked)}/> I am 18 or older and agree to send this entire original file and selected findings to Google Gemini.</label>
-      <button type="button" disabled={!cloudConsent||!!busy} onClick={()=>void perform("Gemini review",hostedReview)}>Ask Gemini to review</button>
+      <label><input type="checkbox" disabled={locked||!!busy} checked={cloudConsent} onChange={e=>setCloudConsent(e.target.checked)}/> I am 18 or older and agree to send this entire original file and selected findings to Google Gemini.</label>
+      <button type="button" disabled={locked||!cloudConsent||!!busy} onClick={()=>void perform("Gemini review",hostedReview)}>Suggest a fix</button>
       </> : <>
-      <h4>Advisory explanation</h4>{shareBrief && <p>Confirm each claim against the source. Gemini may miss or misinterpret requirements.</p>}<p style={{whiteSpace:"pre-wrap"}}>{cloud.explanation}</p>
+      <h4>What went wrong</h4>{shareBrief && <p>Confirm each claim against the source. Gemini may miss or misinterpret requirements.</p>}<p style={{whiteSpace:"pre-wrap"}}>{cloud.explanation}</p>
       <h4>Example</h4><pre>{cloud.example}</pre>
       {cloud.check ? <>
-        <h4>Proposed code · automatic static recheck</h4>
-        <p>{cloud.check.remaining} remaining findings {cloud.check.truncated && "(partial results)"} {cloud.check.incomplete && "· Python checks incomplete"}. Review before use. Applying replaces the draft above.</p>
+        <h4>Suggested code · code check only</h4>
+        <p>{cloud.check.remaining} remaining issues {cloud.check.truncated && "(partial results)"} {cloud.check.incomplete && "· Python checks incomplete"}. Review before use. Using this replaces your working copy.</p>
         {cloud.check.issues.map((issue,i)=><p key={i}>Line {issue.line} · {issue.title}</p>)}
         <pre>{cloud.corrected_code}</pre>
-        <button disabled={!!busy} onClick={()=>{change(cloud.corrected_code);setMessage("Gemini draft applied. Use Recheck draft to save a separate report.");}}>Use Gemini draft</button>
+        <button disabled={locked||!!busy} onClick={()=>{change(cloud.corrected_code);select("Code");setMessage("Suggestion applied. Run tests to check the updated code.");}}>Use suggested code</button>
       </> : <p>No distinct correction returned.</p>}
       </>}
       {busy==="Gemini review" && <p role="status">Reviewing and checking proposed code…</p>}
-    </div>
-   </>}
-   <div className="pt-ai"><h3>On-device AI assistance</h3>
-    <p role="status">Chrome built-in AI · {availability}</p>
-    {ready?<><label><input type="checkbox" disabled={!!busy} checked={consent} onChange={e=>setConsent(e.target.checked)}/> Review the original file and its findings on this device. Chrome may download a model. Applying AI code replaces your draft.</label>
-    <button disabled={!consent||!!busy||original} onClick={()=>void perform("AI review",assist)}>Ask for a fix</button></>:
-    availability!=="checking" && <><p>Chrome’s model is unavailable here. The suggestions above come from static rules. Check model status in chrome://on-device-internals in desktop Chrome.</p>
-    <button type="button" onClick={()=>void checkAI()}>Check AI availability</button></>}
+    </div>}
+   {ready && <details className="pt-ai"><summary>Review privately on this device</summary>
+    <label><input type="checkbox" disabled={locked||!!busy} checked={consent} onChange={e=>setConsent(e.target.checked)}/> Review the original file on this device. Chrome may download a model.</label>
+    <button disabled={locked||!consent||!!busy} onClick={()=>void perform("AI review",assist)}>Ask Chrome for a fix</button>
     {progress && <p>{progress}</p>}
     {advice && <p style={{whiteSpace:"pre-wrap"}}>{advice}</p>}
-    {candidate && <><pre>{candidate}</pre><button disabled={!!busy||!consent} onClick={()=>change(candidate)}>Use AI draft</button></>}
+    {candidate && <><pre>{candidate}</pre><button disabled={locked||!!busy||!consent} onClick={()=>{change(candidate);select("Code")}}>Use suggested code</button></>}
+   </details>}
    </div>
    <p role="status">{busy?busy+"…":message}</p>
    </>}

@@ -1,3 +1,4 @@
+import {discountExamples} from "../lib/workspaceExamples";
 import { lazy, Suspense } from "react";
 
 const CodeEditor = lazy(() => import("../components/CodeEditor"));
@@ -66,6 +67,7 @@ export function AnalysisWorkspacePage() {
         ? original || project[0].text
         : "",
   );
+  const [title,setTitle]=useState(repairSample?"Discount calculator":"");
   const [brief, setBrief] = useState(
     repairSample ? "99 => 99\n100 => 100\n101 => 91\n150 => 140\n500 => 490" :
     verificationSample
@@ -199,7 +201,7 @@ export function AnalysisWorkspacePage() {
       remember(
         response,
         source,
-        mode ? checks.map((line) => line.trim()).join("\n") : "",
+        mode ? checks.map((line) => line.trim()).join("\n") : "", title,
       );
       requestAnimationFrame(() =>
         document
@@ -280,15 +282,17 @@ export function AnalysisWorkspacePage() {
             New analysis
           </h1>
           <p>
-            Paste code or upload a file. For a ZIP, choose one file to analyze.
+            Paste code or drop a file here. For a ZIP, select one file to check.
           </p>
         </div>
         <span className="analysis-private-note">
-          <ShieldCheck size={16} /> Static checks do not run code
+          <ShieldCheck size={16} /> Code runs only with permission
         </span>
       </div>
 
       <form
+        onDragOver={e=>{if(e.dataTransfer.types.includes("Files"))e.preventDefault()}}
+        onDrop={e=>{if(!e.dataTransfer.types.includes("Files"))return;e.preventDefault();if(!reading&&!isSubmitting&&e.dataTransfer.files[0])void upload(e.dataTransfer.files[0])}}
         aria-busy={isSubmitting}
         className={
           project.length ? "analysis-form has-project" : "analysis-form"
@@ -339,7 +343,7 @@ export function AnalysisWorkspacePage() {
                 />
               </div>
           <label className="pt-upload">
-            Open file or ZIP
+            Upload file or ZIP
             <input
               type="file"
               aria-label="Upload code"
@@ -355,7 +359,7 @@ export function AnalysisWorkspacePage() {
           <small>
             {reading
               ? "Reading…"
-              : "UTF-8 · 2 MiB per file · ZIP up to 8 MiB / 50 sources"}
+              : "File up to 2 MiB · ZIP up to 8 MiB / 50 files"}
           </small>
         </div>
         <div className="studio-layout">
@@ -406,6 +410,17 @@ export function AnalysisWorkspacePage() {
               <div className="analysis-editor-heading">
                 <div>
                   <h2 id="analysis-editor-label">Source code</h2>
+                  {!project.length && !source && !brief && lang && <button type="button" className="sample-link"
+                   disabled={isSubmitting||reading}
+                   onClick={()=>{
+                     const ext=Object.keys(languages).find(k=>languages[k]===lang);
+                     if(!ext)return;
+                     handleFilenameChange("Main."+ext);
+                     handleSourceChange(discountExamples[lang]);
+                     setTitle(title||"Discount calculator");
+                     setBrief("Only subtract 10 when the price exceeds 100.\n99 => 99\n100 => 100\n101 => 91");
+                     setMode(true);
+                   }}>Try a {lang} example</button>}
                 </div>
                 <button
                   className="studio-toggle"
@@ -413,12 +428,12 @@ export function AnalysisWorkspacePage() {
                   aria-pressed={plain}
                   onClick={() => setPlain(!plain)}
                 >
-                  {plain ? "Use Monaco" : "Use plain text"}
+                  {plain ? "Use code editor" : "Use plain text"}
                 </button>
               </div>
 
               {!plain ? (
-                <Suspense fallback={<p role="status">Loading Monaco…</p>}>
+                <Suspense fallback={<p role="status">Opening the editor…</p>}>
                   <CodeEditor
                     key={filename}
                     value={source}
@@ -475,18 +490,24 @@ export function AnalysisWorkspacePage() {
           </div>
         </div>
         <section className="studio-brief">
+          <label htmlFor="project-name"><strong>Project name</strong> (optional)</label>
+          <input id="project-name" maxLength={80} placeholder="e.g. Discount calculator" value={title} disabled={isSubmitting||reading} onChange={e=>{setTitle(e.target.value);clearPreviousResult()}}/>
+          <small>For this session only. History uses your filename.</small>
           <div className="studio-step">
-            <label htmlFor="brief">Requirements <span>(optional)</span></label>
+            <label htmlFor="brief">What should the code do? <span>Optional</span></label>
           </div>
-          <textarea id="brief" rows={2} maxLength={2000} disabled={isSubmitting || reading}
+          <textarea id="brief" aria-label="Requirements" rows={4} maxLength={2000} disabled={isSubmitting || reading}
             value={brief} onChange={(event) => { setBrief(event.target.value); clearPreviousResult(); }}
-            placeholder="Example: 120 => 110"
+            placeholder={"Subtract 10 above 100.\n100 => 100\n101 => 91"}
           />
+          <button className="sample-link" type="button" disabled={reading||isSubmitting||!brief.trim()||checks.length>=20||brief.length>=2000}
+            onClick={()=>{setBrief(value=>value.trimEnd()+"\n");clearPreviousResult();const field=document.getElementById("brief") as HTMLTextAreaElement;field.focus();requestAnimationFrame(()=>field.setSelectionRange(field.value.length,field.value.length))}}>+ Add requirement</button>
+          <small>One rule per line. Add a test with <code>input =&gt; expected output</code>.</small>
           <details className="review-options">
-            <summary>Review options and examples</summary>
+            <summary>Options and examples</summary>
             <p>Enter up to 20 lines. Use 120 =&gt; 110 for a test case. Use include: total or exclude: print( for exact text checks, including comments. Other lines are review notes.</p>
           <div className="studio-step">
-            <label htmlFor="mode">Review mode</label>
+            <label htmlFor="mode">What to check</label>
             <select
               id="mode"
               value={mode ? "trace" : "static"}
@@ -497,9 +518,9 @@ export function AnalysisWorkspacePage() {
               }}
             >
               <option value="trace">
-                Static + requirements ({checks.length})
+                Code and requirements ({checks.length})
               </option>
-              <option value="static">Static only</option>
+              <option value="static">Code only</option>
             </select>
           </div>
           </details>
@@ -523,7 +544,7 @@ export function AnalysisWorkspacePage() {
         <div className="analysis-submit-row">
           <div className="analysis-retention-note">
             <LockKeyhole size={14} />
-            <span>Raw source is not retained with completed results.</span>
+            <span>History saves reports without your source code.</span>
           </div>
           <Button
             className="analysis-submit-button"
@@ -554,7 +575,7 @@ export function AnalysisWorkspacePage() {
             className="analysis-loading-message"
             role="status"
           >
-            Checking {lang} source. This usually takes a few seconds.
+            Checking {filename} for issues… Tests run separately.
           </p>
         )}
       </form>
@@ -567,19 +588,19 @@ export function AnalysisWorkspacePage() {
           <p className="sr-only" aria-live="polite" role="status">
             Analysis complete. {analysisResponse.filename}.{" "}
             {analysisResponse.findings.length}{" "}
-            {analysisResponse.findings.length === 1 ? "finding" : "findings"}{" "}
+            {analysisResponse.findings.length === 1 ? "issue" : "issues"}{" "}
             returned.
           </p>
           <span className="analysis-success-icon">
             <CheckCircle2 aria-hidden="true" size={19} />
           </span>
           <div className="analysis-success-copy">
-            <p className="eyebrow">ANALYSIS COMPLETE</p>
+            <p className="eyebrow">CODE CHECK COMPLETE</p>
             <h2 id="analysis-success-title">{analysisResponse.filename}</h2>
             <p>
               {analysisResponse.findings.length}{" "}
-              {analysisResponse.findings.length === 1 ? "finding" : "findings"}{" "}
-              returned.
+              {analysisResponse.findings.length === 1 ? "issue" : "issues"}{" "}
+              reported. Tests have not run yet.
               {analysisResponse.findings_truncated
                 ? " The result was shortened to fit the response limit."
                 : ""}
@@ -590,7 +611,7 @@ export function AnalysisWorkspacePage() {
             onClick={() => navigate("/app/results")}
             type="button"
           >
-            View findings <ArrowRight aria-hidden="true" size={15} />
+            View results <ArrowRight aria-hidden="true" size={15} />
           </button>
         </section>
       )}

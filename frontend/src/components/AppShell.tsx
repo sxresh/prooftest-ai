@@ -112,7 +112,13 @@ export function AppShell() {
     <div className="app-frame">
       <aside aria-label="Workspace sidebar" className={`app-sidebar${menuOpen ? " sidebar-open" : ""}`} id="app-sidebar" ref={sidebarRef}>
         <div className="sidebar-top"><Brand compact /><button aria-label="Close navigation" className="sidebar-close" onClick={() => { setMenuOpen(false); menuButtonRef.current?.focus(); }}><X size={19} /></button></div>
-        <div className="workspace-switch"><span className="workspace-avatar" aria-hidden="true">P</span><span><strong>Personal workspace</strong></span></div>
+        <details className="workspace-menu" onKeyDown={e=>{if(e.key==="Escape"){e.currentTarget.open=false;e.currentTarget.querySelector("summary")?.focus()}}} onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))e.currentTarget.open=false}}>
+          <summary className="workspace-switch"><span className="workspace-avatar" aria-hidden="true">P</span><strong>Personal workspace</strong><span aria-hidden="true">⌄</span></summary>
+          <div onClick={e=>{e.currentTarget.closest("details")!.open=false;setMenuOpen(false)}}>
+            <Link to="/app">Overview</Link><Link to="/app/account">My account</Link><Link to="/app/settings">Settings</Link>
+            <button disabled={signingOut} onClick={()=>void handleLogout()}>Sign out</button>
+          </div>
+        </details>
         <Link className="sidebar-label" onClick={()=>setMenuOpen(false)} to="/app">WORKSPACE</Link>
         <WorkspaceNavigation onNavigate={() => setMenuOpen(false)} />
         <div className="sidebar-spacer" />

@@ -10,13 +10,14 @@ import {
 import type { AnalysisResponse } from "./api";
 
 type AnalysisResultContextValue = {
+  projectTitle: string;
   original: string;
   requirements: string;
   project: import("./projectArchive").ProjectFile[];
   setProject: Dispatch<
     SetStateAction<import("./projectArchive").ProjectFile[]>
   >;
-  remember: (result: AnalysisResponse, source: string, brief?: string) => void;
+  remember: (result: AnalysisResponse, source: string, brief?: string, title?: string) => void;
   analysisResponse: AnalysisResponse | null;
   setAnalysisResponse: Dispatch<SetStateAction<AnalysisResponse | null>>;
 };
@@ -30,6 +31,7 @@ export function AnalysisResultProvider({ children }: PropsWithChildren) {
     null,
   );
 
+  const [projectTitle,setTitle]=useState("");
   const [requirements, setRequirements] = useState("");
   const [project, setProject] = useState<
     import("./projectArchive").ProjectFile[]
@@ -38,11 +40,13 @@ export function AnalysisResultProvider({ children }: PropsWithChildren) {
   const setAnalysisResponse = useCallback<
     Dispatch<SetStateAction<AnalysisResponse | null>>
   >((value) => {
+    setTitle("");
     setOriginal("");
     setRequirements("");
     setResponse(value);
   }, []);
-  function remember(result: AnalysisResponse, source: string, brief = "") {
+  function remember(result: AnalysisResponse, source: string, brief = "", title="") {
+    setTitle(title.trim());
     setRequirements(brief);
     setResponse(result);
     setOriginal(source);
@@ -50,7 +54,7 @@ export function AnalysisResultProvider({ children }: PropsWithChildren) {
   return (
     <AnalysisResultContext.Provider
       value={{
-        requirements,
+        projectTitle, requirements,
         project,
         setProject,
         analysisResponse,

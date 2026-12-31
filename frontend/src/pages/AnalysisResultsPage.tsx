@@ -1,4 +1,6 @@
+import {RequirementEvidence, SourceEvidence} from "../components/Evidence";
 import {traceRequirements} from "../lib/requirements";
+import type {TestSummary} from "../components/PythonVerification";
 import {RepairPanel} from "../components/RepairPanel";
 import {language,explain} from "../lib/repairs";
 import { AlertTriangle, ArrowLeft, Braces, Check, Clock3, Code2, FileCode2, FileText, ShieldAlert } from "lucide-react";
@@ -72,7 +74,9 @@ function formatTimestamp(value: string): string {
 }
 
 export function AnalysisResultsPage({ response, showHistoryLink = false }: { response?: AnalysisResponse; showHistoryLink?: boolean }) {
-  const { analysisResponse: inMemoryResponse,original,requirements,project } = useAnalysisResult();
+  const [tab,select]=useState("Overview");
+  const [test,onSummary]=useState<TestSummary|null>(null);
+  const { projectTitle,analysisResponse: inMemoryResponse,original,requirements,project } = useAnalysisResult();
   const analysisResponse = response ?? inMemoryResponse;
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("all");
   const [downloadingFormats, setDownloadingFormats] = useState<Set<ReportFormat>>(() => new Set());
@@ -113,9 +117,16 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
   }
 
   useEffect(() => {
-    pageHeadingRef.current?.focus();
+    pageHeadingRef.current?.focus({preventScroll:true});
+    pageHeadingRef.current?.closest(".analysis-results-page")?.scrollIntoView({block:"start"});
   }, []);
 
+  const summaryRef=useRef<HTMLElement>(null);
+  useEffect(()=>{
+    if(test && !test.running && test.total){
+      summaryRef.current?.scrollIntoView({block:"nearest"});
+    }
+  },[test?.running,test?.total]);
   if (!hasAnalysisResponse(analysisResponse)) {
     return (
       <div className="analysis-results-page">
@@ -139,14 +150,25 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
   }
 
   const findingsTruncated = analysisResponse.findings_truncated;
+  const active=analysisResponse.analysis_id===inMemoryResponse?.analysis_id && !!original;
+  const notes=requirements.split("\n").filter(line=>!line.includes("=>")).join("\n");
+  const canRun=active && /\.(py|java|c|cpp|cc|cxx|js|mjs|ts|go)$/i.test(analysisResponse.filename);
+  const preview=import.meta.env.MODE==="static-preview";
+  const tabs=["Overview","Problems",...(canRun?["Tests"]:[]),...(active?["Code",...(!preview?["Fix"]:[])]:[]),"Report"];
+  const tests=active?test:null;
+  const complete=!!tests?.total && !tests.running;
+  const allPassed=complete && tests?.passed===tests?.total;
+  const partial=findingsTruncated || (language(analysisResponse.filename)==="Python" && analysisResponse.ruff_status!=="completed");
+  const next=counts.all?"Problems":canRun?"Tests":active?"Code":"Report";
+  const title=active&&projectTitle?projectTitle:analysisResponse.filename;
 
   return (
     <div className="analysis-results-page">
       <div className="analysis-page-heading results-page-heading">
         <div>
           <p className="eyebrow">{showHistoryLink ? "SAVED ANALYSIS" : "ANALYSIS RESULTS"}</p>
-          <h1 ref={pageHeadingRef} tabIndex={-1}>{analysisResponse.filename}</h1>
-          <p>Static analysis report. Static checks did not run this code. Sandbox verification is separate.</p>
+          <h1 ref={pageHeadingRef} tabIndex={-1}>{title}</h1>
+          <p>{title!==analysisResponse.filename && analysisResponse.filename+" · "}{language(analysisResponse.filename)} · {showHistoryLink?"Saved code check":"Current session"}</p>
         </div>
         <div className="results-header-actions">
           {showHistoryLink && <Link className="results-new-analysis" to="/app/history"><ArrowLeft aria-hidden="true" size={16} /> Back to history</Link>}
@@ -154,6 +176,33 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
         </div>
       </div>
 
+      <section ref={summaryRef} className="outcome-strip" aria-label="Check and test summary">
+        <div><span>Original code check</span><strong>{counts.all} {counts.all===1?"issue":"issues"} reported{partial?" · Partial check":""}</strong></div>
+        <div aria-live="polite"><span>{tests?.improved?"Updated code":"Test results"}</span>
+          <strong className={allPassed?"pass-text":complete?"fail-text":tests?.running?"busy-text":""}>{tests?.running?tests.activity:complete?tests!.passed+" / "+tests!.total+" passed":active?"Not run": "No test data saved"}</strong>
+          {complete && tests?.improved && <small>Before: {tests.baseline}/{tests.total} passed</small>}
+        </div>
+        {complete && tests && <button className="work-primary" onClick={()=>saveReportBlob(new Blob([tests.code],{type:"text/plain;charset=utf-8"}),tests.extension==="java"?"Main.java":"best-tested."+tests.extension)}>
+          {tests.improved&&allPassed?"Download fixed code":"Download tested code"}</button>}
+        {!complete && <button className="work-primary" onClick={()=>{if(tab==="Tests"&&document.getElementById("test-options"))document.getElementById("test-options")?.focus();else select(tests?.running?"Tests":tab===next?"Overview":next)}}>
+          {tests?.running&&tab!=="Tests"?"View progress":tab==="Tests"&&!preview?"Run options ↓":tab===next?"Overview":next==="Tests"?"Review tests":next==="Problems"?"Review issues":next==="Report"?"Download report":"Review code"}</button>}
+      </section>
+      <nav className="work-nav" aria-label="Result sections">{tabs.map(name=>
+        <button key={name} type="button" aria-pressed={name===tab} onClick={()=>select(name)}>{name}{name==="Problems"?" ("+counts.all+")":name==="Tests"&&tests?" ("+tests.count+")":""}</button>)}</nav>
+      {tab==="Overview" && <section className="overview-card">
+        <h2>{tests?.running?"Testing in progress":allPassed?"All selected tests passed":complete?"Some tests did not pass":counts.all?"What needs attention":partial?"The check was incomplete":"No issues found in the code check"}</h2>
+        <p>{complete?"These results cover only the selected inputs and expected outputs.":active?"The code check looks for common issues without executing your program.":"This report covers the original code check. Source and test results are not stored here."}</p>
+        {complete && !allPassed && <button className="issue-link" onClick={()=>select("Tests")}><span>{tests!.total-tests!.passed} tests need attention · Compare expected and actual output</span><small>View evidence →</small></button>}
+        {analysisResponse.findings.slice().sort((a,b)=>["error","warning","info"].indexOf(a.severity)-["error","warning","info"].indexOf(b.severity)).slice(0,3).map(issue=>
+          <button className="issue-link" key={issue.finding_id} onClick={()=>{setSeverityFilter("all");select("Problems")}}><span>{issue.title}</span><small>Line {issue.line_start} →</small></button>)}
+        {canRun && !!tests?.count && !complete && !tests.running && <p className="test-hint">{tests.count} {tests.count===1?"example is":"examples are"} selected. Review the expected outputs before running tests.</p>}
+        <div className="work-actions">
+          {canRun && (complete||next!=="Tests") && <button onClick={()=>select("Tests")}>{complete?"View test results":"Choose test cases"}</button>}
+          {active && !preview && !allPassed && <button onClick={()=>select("Fix")}>Get a suggested fix</button>}
+          {active && <button onClick={()=>select("Report")}>Export code check</button>}
+        </div>
+      </section>}
+      <div hidden={tab!=="Report"}>
       <section aria-label="Analysis summary" className="results-summary">
         <div className="results-summary-main">
           <span className="results-complete-mark"><Check aria-hidden="true" size={16} /></span>
@@ -176,7 +225,7 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
           <div className="report-downloads-heading">
             <div>
               <h2 id="report-downloads-title">Download report</h2>
-              <p>Export this saved static-analysis result.</p>
+              <p>Original code check only. {canRun && "Download separate test evidence from Tests after a run."}</p>
             </div>
             <div className="report-download-options">
               {reportOptions.map(({ format, label, icon: Icon }) => {
@@ -208,6 +257,7 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
         </section>
       )}
 
+      </div>
       {shouldShowTruncationWarning(findingsTruncated) && (
         <div className="results-truncation-warning" role="status">
           <AlertTriangle aria-hidden="true" size={17} />
@@ -218,15 +268,16 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
       {analysisResponse.ruff_status === "skipped_syntax_error" && (
         <div className="results-ruff-note" role="status">
           <ShieldAlert aria-hidden="true" size={17} />
-          <p>Ruff was skipped because the source contains a syntax error. The status and message above reflect the backend result.</p>
+          <p>Fix the syntax error and check again to see other Python issues.</p>
         </div>
       )}
 
+      <div hidden={tab!=="Problems"}>
       <section aria-labelledby="findings-title" className="results-findings-section">
         <div className="results-findings-heading">
           <div>
             <p className="eyebrow">STATIC ANALYSIS</p>
-            <h2 id="findings-title">Findings <span>{counts.all}</span></h2>
+            <h2 id="findings-title">Problems <span>{counts.all}</span></h2>
           </div>
           <nav aria-label="Filter findings by severity" className="finding-filters">
             {severityFilters.map(({ value, label }) => (
@@ -246,7 +297,7 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
         {findingsState === "clean" ? (
           <div className="results-empty" role="status">
             <span className="results-state-icon"><Check aria-hidden="true" size={20} /></span>
-            <div><h3>No findings returned</h3><p>The analysis completed and the backend returned no findings for this source.</p></div>
+            <div><h3>No issues found in this check</h3><p>This does not verify program behavior. Test results are separate.</p></div>
           </div>
         ) : findingsState === "filtered_empty" ? (
           <div className="results-filter-empty" role="status">No {severityFilter} findings in this analysis.</div>
@@ -266,6 +317,7 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
                       {syntaxFinding && <span className="syntax-finding-label">Syntax error</span>}
                     </div>
                     <p className="finding-message">{finding.message}</p>
+                    {active && <SourceEvidence source={original} start={finding.line_start} end={finding.line_end} column={finding.column_start}/>}
                     <details className="pt-explain"><summary>Explain &amp; show example</summary>
                       <p>{explain(finding)[0]}</p><pre>{explain(finding)[1]}</pre>
                     </details>
@@ -284,16 +336,18 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
         )}
       </section>
 
-      {analysisResponse.analysis_id===inMemoryResponse?.analysis_id && <>
+      </div>
+      {tab==="Overview" && active && <>
         {project.length>0 && <Link className="studio-toggle" to="/app/new-analysis">Back to project · {project.length} files</Link>}
-        {requirements.trim() && <section className="studio-brief">
-          <p className="eyebrow">ORIGINAL SOURCE · THIS TAB ONLY</p><h2>Requirement review</h2>
-          <p>Exact text includes comments and strings. Suggested lines are keyword matches only. Behavior has not been tested.</p>
-          {traceRequirements(requirements,original).map(({label,status,matches},i)=>
+        {tests && <RequirementEvidence report={tests.evidence} before={tests.before} changed={tests.improved} openTests={()=>select("Tests")}/>}
+        {!tests && notes.trim() && <section className="studio-brief">
+          <p className="eyebrow">ORIGINAL CODE</p><h2>Your requirements</h2>
+          <p>Matching words may include comments. Use tests to check how your program behaves.</p>
+          {traceRequirements(notes,original).map(({label,status,matches},i)=>
             <article key={i}><strong>{status}</strong><span>{label}</span><small>{matches.length?"Lines "+matches.join(", "):"No matching text"}</small></article>)}
         </section>}
       </>}
-      <RepairPanel requirements={analysisResponse.analysis_id===inMemoryResponse?.analysis_id?requirements:""} key={analysisResponse.analysis_id} result={analysisResponse} source={analysisResponse.analysis_id===inMemoryResponse?.analysis_id?original:""}/>
+      <RepairPanel tested={complete&&tests?.improved?tests.code:""} tab={tab} select={select} locked={!!tests?.running} onSummary={onSummary} requirements={analysisResponse.analysis_id===inMemoryResponse?.analysis_id?requirements:""} key={analysisResponse.analysis_id} result={analysisResponse} source={analysisResponse.analysis_id===inMemoryResponse?.analysis_id?original:""}/>
     </div>
   );
 }

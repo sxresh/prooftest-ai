@@ -542,9 +542,20 @@ export async function runPythonTests(
     method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},
     body:JSON.stringify(body),cache:"no-store",
   });
+  function validate(report:TestReport){
+    const normalize=(value:string)=>value.replace(/\r\n/g,"\n").replace(/\n$/,"");
+    if(!Array.isArray(report.results)||report.results.length!==cases.length||
+      !report.draft_sha256 || report.results.some((r,i)=>
+        !r || !["compile_error","blocked","passed","mismatch","timeout","resource_limit","runtime_error","output_limit","invalid_output"].includes(r.status) ||
+        (["passed","mismatch"].includes(r.status) && (typeof r.stdout!=="string"||
+          (normalize(r.stdout)===normalize(cases[i].expected))!==(r.status==="passed"))))){
+      throw new ApiRequestError("Incomplete or inconsistent test evidence. Please retry.",502,"invalid_evidence");
+    }
+    return report;
+  }
   const payload = {analysis_id,draft,cases,consent:true,...(automated?{automated:true}:{})};
   const response = await post<TestReport|QueueTicket>("code-tests",{...payload,enqueue:true});
-  if ("results" in response) return response;
+  if ("results" in response) return validate(response);
   const ticket = response.ticket;
   let current = response;
   try {
@@ -560,5 +571,5 @@ export async function runPythonTests(
   } finally {
     notify("");
   }
-  return post<TestReport>("code-tests",{...payload,ticket});
+  return validate(await post<TestReport>("code-tests",{...payload,ticket}));
 }

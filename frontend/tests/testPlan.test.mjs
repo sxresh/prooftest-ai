@@ -34,3 +34,8 @@ test("blank brief produces editable templates and literal checks stay separate",
   assert.equal(generateCases("", "pass").length, 2);
   assert.equal(generateCases("exclude: eval(", "").length, 0);
 });
+
+test("a sentence-ending period preserves the threshold and decimals stay distinct", () => {
+  assert.deepEqual(generateCases("Apply above 100.", "").map(c => c.input), ["99", "100", "101"]);
+  assert.equal(generateCases("Apply above 100.5.", "")[0].kind, "Behavior");
+});
