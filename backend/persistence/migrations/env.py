@@ -7,7 +7,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
-from backend.core.config import get_settings
+from backend.core.config import migration_database_url
 from backend.persistence.models import Base
 
 config = context.config
@@ -19,9 +19,7 @@ target_metadata = Base.metadata
 
 def run_migrations_offline() -> None:
     """Render migration SQL without connecting to the configured database."""
-    database_url = get_settings().database_url
-    if not database_url:
-        raise RuntimeError("DATABASE_URL is required to render migration SQL.")
+    database_url = migration_database_url()
     context.configure(
         url=database_url,
         target_metadata=target_metadata,
@@ -35,9 +33,7 @@ def run_migrations_offline() -> None:
 
 def run_migrations_online() -> None:
     """Apply migrations using a NullPool connection and hidden SQL parameters."""
-    database_url = get_settings().database_url
-    if not database_url:
-        raise RuntimeError("DATABASE_URL is required to run migrations.")
+    database_url = migration_database_url()
     section = config.get_section(config.config_ini_section, {})
     section["sqlalchemy.url"] = database_url
     connectable = engine_from_config(

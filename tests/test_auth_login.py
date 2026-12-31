@@ -122,7 +122,7 @@ def test_login_redirects_with_transaction_values_and_secure_binding_cookie(login
     assert parameters["nonce"] == [credentials.nonce]
     assert parameters["code_challenge"] == [credentials.pkce_challenge]
     assert parameters["code_challenge_method"] == ["S256"]
-    assert parameters["scope"] == ["openid"]
+    assert parameters["scope"] == ["openid email profile"]
     assert parameters["redirect_uri"] == [TEST_REDIRECT_URI]
     assert parameters["client_id"] == [TEST_CLIENT_ID]
     assert credentials.browser_binding_value not in location

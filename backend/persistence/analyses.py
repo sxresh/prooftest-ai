@@ -105,12 +105,7 @@ class AnalysisRepository:
             if owner is None:
                 raise RuntimeError("Authenticated owner is unavailable.")
 
-            database_now = db.scalar(select(_database_now(db)))
-            if database_now is None:
-                raise RuntimeError("Database clock is unavailable.")
-            if database_now.tzinfo is None:
-                database_now = database_now.replace(tzinfo=UTC)
-            database_now = database_now.astimezone(UTC)
+            database_now = _database_time(db)
 
             # Keep expired processing rows as counted failed attempts instead of deleting them.
             db.execute(
@@ -246,12 +241,7 @@ class AnalysisRepository:
     ) -> bool:
         """Retain safe failure metadata for 24 hours without storing request source."""
         with session_scope(self._factory) as db:
-            database_now = db.scalar(select(_database_now(db)))
-            if database_now is None:
-                raise RuntimeError("Database clock is unavailable.")
-            if database_now.tzinfo is None:
-                database_now = database_now.replace(tzinfo=UTC)
-            database_now = database_now.astimezone(UTC)
+            database_now = _database_time(db)
             result = db.execute(
                 update(Analysis)
                 .where(
@@ -334,8 +324,22 @@ class AnalysisRepository:
         response_builder: Callable[[Analysis, list[Finding]], T],
     ) -> T:
         """Fence completion to a live claim and validate the response before committing."""
-        now = datetime.now(UTC)
         with session_scope(self._factory) as db:
+            # Use the same clock as admission and recheck the lease at UPDATE time.
+            start = db.scalar(
+                select(Analysis.created_at)
+                .where(
+                    Analysis.id == analysis_id,
+                    Analysis.owner_user_id == owner_user_id,
+                    Analysis.status == "processing",
+                )
+                .with_for_update()
+            )
+            if start is None:
+                raise AnalysisClaimUnavailable
+            if start.tzinfo is None:
+                start = start.replace(tzinfo=UTC)
+            now = max(start, _database_time(db))
             analysis = db.execute(
                 update(Analysis)
                 .where(
@@ -498,9 +502,16 @@ class AnalysisRepository:
 
     def get_completed(self, analysis_id: UUID, owner_user_id: UUID) -> Analysis | None:
         """Load an owner's retained completed analysis and ordered response children."""
+        result = self.get_completed_with_time(analysis_id, owner_user_id)
+        return result[0] if result else None
+
+    def get_completed_with_time(
+        self, analysis_id: UUID, owner_user_id: UUID
+    ) -> tuple[Analysis, datetime] | None:
+        """Read the retained result and export time on the same database connection."""
         with session_scope(self._factory) as db:
-            return db.scalar(
-                select(Analysis)
+            row = db.execute(
+                select(Analysis, _database_now(db))
                 .options(
                     selectinload(Analysis.findings),
                     selectinload(Analysis.suggestions),
@@ -511,7 +522,8 @@ class AnalysisRepository:
                     Analysis.status == "completed",
                     Analysis.retention_expires_at > _database_now(db),
                 )
-            )
+            ).one_or_none()
+            return (row[0], row[1]) if row is not None else None
 
     def delete_completed(self, analysis_id: UUID, owner_user_id: UUID) -> bool:
         """Delete only this owner's completed analysis; expiration does not prevent deletion."""
@@ -551,6 +563,13 @@ class AnalysisRepository:
                 )
                 is not None
             )
+
+
+def _database_time(db: ORMSession) -> datetime:
+    value = db.scalar(select(_database_now(db)))
+    if value is None:
+        raise RuntimeError("Database clock is unavailable.")
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 def _database_now(db: ORMSession):

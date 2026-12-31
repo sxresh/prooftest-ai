@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import AsyncIterator
 from uuid import uuid4
 
@@ -26,6 +28,7 @@ from backend.api.dependencies import (
     SessionAuthenticationRequired,
 )
 from backend.api.middleware import RuntimeCORSMiddleware
+from backend.api.python_tests import router as python_tests_router
 from backend.api.reports import router as reports_router
 from backend.api.schemas import APIErrorResponse
 from backend.core.config import Settings, get_settings
@@ -41,12 +44,62 @@ from backend.persistence.database import (
 )
 from backend.persistence.identities import IdentityService
 from backend.persistence.retention import AuthenticationRetentionRepository
+from backend.sandbox_client import Admission
 from backend.security.google_oidc import GoogleOIDCProvider
 from backend.security.oidc_transactions import OIDCTransactionService
+from backend.security.session_profiles import SessionProfiles
 from backend.security.sessions import CSRFService, SessionService
 from backend.security.tokens import CSRFTokenManager, PKCEVerifierCipher
 
 logger = logging.getLogger(__name__)
+
+
+def validate_production_worker() -> None:
+    """The API must never own a development runner or privileged credentials."""
+    for name in ("PROOFTEST_MODAL_DEV", "PROOFTEST_LOCAL_PYTHON"):
+        if os.getenv(name, "0") not in {"0", "false"}:
+            raise RuntimeError("Development execution is forbidden in production")
+    for name in (
+        "MODAL_TOKEN_ID",
+        "MODAL_TOKEN_SECRET",
+        "MODAL_CONFIG_PATH",
+        "AWS_SECRET_ACCESS_KEY",
+        "MIGRATION_DATABASE_URL",
+        "PROOFTEST_MODAL_PYTHON",
+        "PROOFTEST_MODAL_DEV_STATE",
+    ):
+        if os.getenv(name):
+            raise RuntimeError("Remove privileged configuration from the production API")
+    if os.getenv("PROOFTEST_ISOLATED_WORKER") == "1":
+        if os.name != "posix" or os.geteuid() == 0 or not os.access("/usr/bin/ssh", os.X_OK):
+            raise RuntimeError("Production verification requires a non-root SSH client")
+        validate_worker_files(Path("/etc/prooftest"), os.geteuid())
+
+
+def validate_worker_files(directory: Path, uid: int) -> None:
+    parent = directory.lstat()
+    if (
+        directory.is_symlink()
+        or not directory.is_dir()
+        or parent.st_uid not in {0, uid}
+        or parent.st_mode & 0o022
+    ):
+        raise RuntimeError("Unsafe worker SSH directory")
+    for name in ("worker_key", "worker_known_hosts"):
+        path = directory / name
+        info = path.lstat()
+        private = name == "worker_key"
+        if (
+            path.is_symlink()
+            or not path.is_file()
+            or not info.st_size
+            or not os.access(path, os.R_OK)
+            or info.st_uid not in ({uid} if private else {0, uid})
+            or info.st_mode & (0o077 if private else 0o022)
+        ):
+            raise RuntimeError("Unsafe worker SSH configuration")
+
+
 RETENTION_CLEANUP_MAX_BATCHES_PER_CYCLE = 5
 
 
@@ -63,6 +116,7 @@ class AuthRuntime:
     identities: IdentityService
     sessions: SessionService
     csrf: CSRFService
+    profiles: SessionProfiles = field(default_factory=SessionProfiles)
 
 
 SettingsLoader = Callable[[], Settings]
@@ -156,6 +210,7 @@ async def _retention_cleanup_loop(
     interval_seconds: int,
     stop_event: asyncio.Event,
     batch_size: int = DEFAULT_RETENTION_CLEANUP_BATCH_SIZE,
+    profiles: SessionProfiles | None = None,
 ) -> None:
     while not stop_event.is_set():
         try:
@@ -165,6 +220,8 @@ async def _retention_cleanup_loop(
             pass
 
         try:
+            if profiles is not None:
+                profiles.purge_expired()
             await _run_retention_cleanup_in_thread(factory, batch_size)
         except asyncio.CancelledError:
             raise
@@ -197,6 +254,10 @@ def create_app(
         try:
             runtime_settings = settings if settings is not None else settings_loader()
             runtime_settings.require_auth_runtime()
+            if runtime_settings.environment.casefold() in {"prod", "production"}:
+                validate_production_worker()
+            application.state.worker_admission = Admission()
+            application.state.local_python = runtime_settings.environment == "development"
             application.title = runtime_settings.app_name
             engine = database_engine_factory(runtime_settings)
             factory = session_factory_factory(engine)
@@ -224,6 +285,7 @@ def create_app(
                     runtime_settings.retention_cleanup_interval_seconds,
                     cleanup_stop_event,
                     runtime_settings.retention_cleanup_batch_size,
+                    application.state.auth_runtime.profiles,
                 ),
                 name="prooftest-retention-cleanup",
             )
@@ -248,6 +310,9 @@ def create_app(
     )
 
     # Add the body limiter first so exact-origin CORS wraps its early 413 response.
+    from backend.sandbox_queue import RequestCapacity
+
+    application.add_middleware(RequestCapacity)
     application.add_middleware(AnalysisBodyLimitMiddleware)
     application.add_middleware(
         RuntimeCORSMiddleware,
@@ -284,6 +349,7 @@ def create_app(
 
     application.include_router(auth_router)
     application.include_router(analyses_router)
+    application.include_router(python_tests_router)
     application.include_router(reports_router)
 
     @application.get("/health")

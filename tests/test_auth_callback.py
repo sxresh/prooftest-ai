@@ -111,6 +111,9 @@ def callback_context():
                 {
                     "iss": CANONICAL_ISSUER,
                     "sub": "verified-google-subject",
+                    "name": "Test Person",
+                    "email": "person@example.test",
+                    "email_verified": True,
                     "aud": TEST_CLIENT_ID,
                     "exp": now + timedelta(minutes=5),
                     "iat": now,
@@ -185,6 +188,10 @@ def test_callback_verifies_identity_creates_session_and_redirects_to_app(
     assert response.headers["location"] == f"{TEST_ORIGIN}/app"
     session_cookie = _cookie(response, "__Host-pt_session")
     assert session_cookie.value
+    assert client.get("/auth/profile-key").json()["google"] == {
+        "name": "Test Person",
+        "email": "person@example.test",
+    }
     assert session_cookie["secure"]
     assert session_cookie["httponly"]
     assert session_cookie["samesite"].lower() == "lax"

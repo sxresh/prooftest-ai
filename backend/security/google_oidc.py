@@ -59,6 +59,8 @@ class VerifiedGoogleIdentity:
 
     issuer: str
     subject: str
+    name: str = ""
+    email: str = ""
 
 
 @dataclass(frozen=True)
@@ -138,7 +140,7 @@ class GoogleOIDCProvider:
             "client_id": self._client_id,
             "redirect_uri": self._redirect_uri,
             "response_type": "code",
-            "scope": "openid",
+            "scope": "openid email profile",
             "state": credentials.state,
             "nonce": credentials.nonce,
             "code_challenge": credentials.pkce_challenge,
@@ -242,7 +244,22 @@ class GoogleOIDCProvider:
             raise GoogleOIDCError("Google identity token is invalid") from None
         if not constant_time_equal(received_nonce_hash, expected_nonce_hash):
             raise GoogleOIDCError("Google identity token is invalid")
-        return VerifiedGoogleIdentity(issuer=CANONICAL_ISSUER, subject=subject)
+        name = claims.get("name")
+        email = claims.get("email")
+        return VerifiedGoogleIdentity(
+            issuer=CANONICAL_ISSUER,
+            subject=subject,
+            name=name.strip()
+            if isinstance(name, str) and name.isprintable() and len(name) <= 100
+            else "",
+            email=email
+            if claims.get("email_verified") is True
+            and isinstance(email, str)
+            and email.isprintable()
+            and "@" in email
+            and len(email) <= 254
+            else "",
+        )
 
     def _get_discovery(self) -> _Discovery:
         if self._discovery is not None:

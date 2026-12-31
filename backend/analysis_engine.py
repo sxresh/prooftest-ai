@@ -6,8 +6,10 @@ import ast
 import json
 import math
 import multiprocessing
+import os
 import pickle
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -16,14 +18,27 @@ from enum import Enum
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-DEFAULT_MAX_SOURCE_BYTES = 256 * 1024
-DEFAULT_MAX_SOURCE_LINES = 10_000
+from backend.languages import SUFFIXES
+
+DEFAULT_MAX_SOURCE_BYTES = 2 * 1024 * 1024
+DEFAULT_MAX_SOURCE_LINES = 50_000
 DEFAULT_MAX_FINDINGS = 100
 DEFAULT_RUFF_TIMEOUT_SECONDS = 5.0
 DEFAULT_AST_TIMEOUT_SECONDS = 5.0
 DEFAULT_ANALYSIS_TIMEOUT_SECONDS = 5.0
 DEFAULT_MAX_RUFF_OUTPUT_BYTES = 1024 * 1024
 _monotonic = time.monotonic
+
+
+def _ruff_command(executable: str) -> str:
+    """Prefer the interpreter's installed CLI even without shell activation."""
+    if executable == "ruff" and sys.prefix != sys.base_prefix:
+        local = Path(sys.executable).with_name("ruff.exe" if os.name == "nt" else "ruff")
+        if local.is_file():
+            return str(local)
+    return executable
+
+
 _sleep = time.sleep
 
 
@@ -129,6 +144,11 @@ class _AstResult:
 def _ast_worker(source: str, source_name: str, max_findings: int, sender: Any) -> None:
     """Parse source in a spawned process; this worker never imports submitted code."""
     try:
+        if not source_name.endswith(".py"):
+            from backend.languages import inspect_source
+
+            sender.send(("ok", tuple(inspect_source(source, source_name, max_findings))))
+            return
         try:
             tree = ast.parse(source, filename=source_name, mode="exec")
         except SyntaxError as error:
@@ -335,6 +355,14 @@ def analyze_source(
         )
         return AnalysisResult(display_name, (parse_finding,), RuffStatus.SKIPPED_SYNTAX_ERROR)
 
+    if not display_name.endswith(".py"):
+        return AnalysisResult(
+            display_name,
+            ast_result.findings[: analysis_config.max_findings],
+            RuffStatus.UNAVAILABLE,
+            "Ruff is Python-only. Tree-sitter completed.",
+            len(ast_result.findings) > analysis_config.max_findings,
+        )
     findings = list(ast_result.findings)
     ruff_result = _run_ruff(
         source,
@@ -380,9 +408,9 @@ def _normalize_source_name(source_name: str) -> str:
         or windows_path.drive
         or windows_path.is_absolute()
         or any(part in {"", ".", ".."} for part in path_parts)
-        or not path_parts[-1].endswith(".py")
+        or not path_parts[-1].endswith(SUFFIXES)
     ):
-        raise AnalysisInputError("source_name must be a safe relative .py path")
+        raise AnalysisInputError("source_name must be a safe relative source path")
     return normalized
 
 
@@ -493,7 +521,7 @@ def _run_ruff(
         else:
             source_path.write_text(source, encoding="utf-8")
             command = [
-                config.ruff_executable,
+                _ruff_command(config.ruff_executable),
                 "check",
                 "--isolated",
                 "--no-cache",
@@ -510,6 +538,12 @@ def _run_ruff(
                     process = subprocess.Popen(
                         command,
                         cwd=temp_path,
+                        env={
+                            k: v
+                            for k, v in os.environ.items()
+                            if k.upper()
+                            in {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR"}
+                        },
                         stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL,
                         shell=False,

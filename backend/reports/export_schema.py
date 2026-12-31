@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from backend.languages import SUFFIXES
 from backend.persistence.models import Analysis
 
 REPORT_SCHEMA_VERSION = "1.0"
@@ -57,7 +58,7 @@ class AnalysisReportV1(BaseModel):
 
     @field_validator("filename")
     @classmethod
-    def validate_relative_python_filename(cls, value: str) -> str:
+    def validate_relative_source_filename(cls, value: str) -> str:
         normalized = value.replace("\\", "/")
         windows_path = PureWindowsPath(value)
         parts = normalized.split("/")
@@ -67,9 +68,9 @@ class AnalysisReportV1(BaseModel):
             or windows_path.drive
             or windows_path.is_absolute()
             or any(part in {"", ".", ".."} for part in parts)
-            or not parts[-1].endswith(".py")
+            or not parts[-1].endswith(SUFFIXES)
         ):
-            raise ValueError("filename must be a safe relative .py path")
+            raise ValueError("filename must be a safe relative source path")
         return normalized
 
 
@@ -101,11 +102,11 @@ def build_analysis_report(analysis: Analysis, *, generated_at: datetime) -> Anal
         for finding in analysis.findings
     )
     return AnalysisReportV1(
-        generated_at=_as_utc(generated_at),
+        generated_at=max(_as_utc(generated_at), _as_utc(analysis.completed_at)),
         analysis_id=f"an_{analysis.id}",
         status="completed",
         created_at=_as_utc(analysis.created_at),
-        completed_at=_as_utc(analysis.finished_at),
+        completed_at=_as_utc(analysis.completed_at),
         filename=filename,
         ruff_status=analysis.ruff_status,
         findings_truncated=analysis.findings_truncated,

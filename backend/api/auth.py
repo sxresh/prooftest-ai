@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Request, status
@@ -10,7 +11,9 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from backend.api.dependencies import (
     SESSION_COOKIE_NAME,
+    AuthenticatedPrincipal,
     AuthenticationRuntimeUnavailable,
+    get_authenticated_principal,
     get_csrf_bootstrap_token,
     require_frontend_origin,
 )
@@ -195,6 +198,7 @@ def callback(request: Request) -> Response:
     try:
         user_id = runtime.identities.get_or_create_user_id(identity.issuer, identity.subject)
         session = runtime.sessions.create_session(user_id)
+        runtime.profiles.put(session.session_token, identity.name, identity.email)
     except SQLAlchemyError:
         return _callback_error(
             request_id,
@@ -301,6 +305,7 @@ def logout(
         # A false result after validation represents an already-revoked or removed row;
         # the request has already proved possession of the session-bound CSRF token.
         runtime.sessions.revoke_session(raw_session_token)
+        runtime.profiles.remove(raw_session_token)
     except SQLAlchemyError:
         raise AuthenticationRuntimeUnavailable from None
 
@@ -313,3 +318,21 @@ def logout(
         samesite="lax",
     )
     return response
+
+
+@router.get("/profile-key")
+def profile_key(
+    request: Request,
+    principal: AuthenticatedPrincipal = Depends(get_authenticated_principal),
+) -> JSONResponse:
+    """Return optional display claims for the current validated session."""
+    key = sha256(b"prooftest.device-profile.v1:" + principal.user_id.bytes).hexdigest()
+    return JSONResponse(
+        {
+            "key": key,
+            "google": request.app.state.auth_runtime.profiles.get(
+                request.cookies[SESSION_COOKIE_NAME]
+            ),
+        },
+        headers={"Cache-Control": "no-store, private", "Vary": "Cookie"},
+    )

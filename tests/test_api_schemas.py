@@ -119,16 +119,16 @@ def test_analysis_request_rejects_missing_invalid_and_extra_fields(
 
 
 def test_source_request_enforces_utf8_byte_limit() -> None:
-    with pytest.raises(ValidationError, match="256 KiB"):
+    with pytest.raises(ValidationError, match="2 MiB"):
         AnalysisSourceRequest.model_validate(
-            {"kind": "text", "filename": "example.py", "source_text": "é" * 131_073}
+            {"kind": "text", "filename": "example.py", "source_text": "é" * 1_048_577}
         )
 
 
 def test_source_request_enforces_line_limit() -> None:
-    with pytest.raises(ValidationError, match="10,000-line"):
+    with pytest.raises(ValidationError, match="50,000-line"):
         AnalysisSourceRequest.model_validate(
-            {"kind": "text", "filename": "example.py", "source_text": "\n" * 10_000 + "x"}
+            {"kind": "text", "filename": "example.py", "source_text": "\n" * 50_000 + "x"}
         )
 
 

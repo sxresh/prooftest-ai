@@ -8,8 +8,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-MAX_SOURCE_BYTES = 256 * 1024
-MAX_SOURCE_LINES = 10_000
+from backend.languages import SUFFIXES
+
+MAX_SOURCE_BYTES = 2 * 1024 * 1024
+MAX_SOURCE_LINES = 50_000
 MAX_FINDINGS = 100
 MAX_SUGGESTIONS = 10
 MAX_RESPONSE_BYTES = 256 * 1024
@@ -55,9 +57,9 @@ class AnalysisSourceRequest(APIModel):
             or windows_path.drive
             or windows_path.is_absolute()
             or any(part in {"", ".", ".."} for part in parts)
-            or not parts[-1].endswith(".py")
+            or not parts[-1].endswith(SUFFIXES)
         ):
-            raise ValueError("filename must be a safe relative .py path")
+            raise ValueError("filename must be a safe relative source path")
         return normalized
 
     @field_validator("source_text")
@@ -69,9 +71,9 @@ class AnalysisSourceRequest(APIModel):
             raise ValueError("source_text must contain valid Unicode text") from error
 
         if source_size > MAX_SOURCE_BYTES:
-            raise ValueError("source_text exceeds the 256 KiB limit")
+            raise ValueError("source_text exceeds the 2 MiB limit")
         if len(value.splitlines()) > MAX_SOURCE_LINES:
-            raise ValueError("source_text exceeds the 10,000-line limit")
+            raise ValueError("source_text exceeds the 50,000-line limit")
         return value
 
 

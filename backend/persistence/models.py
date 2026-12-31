@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -193,6 +193,7 @@ class Analysis(Base):
         DateTime(timezone=True), nullable=False, server_default=sql_text("CURRENT_TIMESTAMP")
     )
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     retention_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_code: Mapped[str | None] = mapped_column(String(80))
@@ -217,6 +218,17 @@ class Analysis(Base):
         server_default=sql_text("0"),
     )
     ai_actual_cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(10, 6))
+
+    @property
+    def completed_at(self) -> datetime:
+        """Bound legacy mixed-clock completion times without changing stored evidence."""
+        if self.finished_at is None:
+            raise ValueError("Analysis has no completion time")
+
+        def aware(value: datetime) -> datetime:
+            return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+        return max(aware(self.created_at), aware(self.finished_at))
 
     owner: Mapped[User] = relationship(back_populates="analyses")
     findings: Mapped[list[Finding]] = relationship(

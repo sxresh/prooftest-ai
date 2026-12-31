@@ -208,6 +208,29 @@ def test_every_report_format_hides_unavailable_analyses(
     _assert_error(response, 404, "analysis_not_found")
 
 
+def test_reversed_legacy_times_are_bounded_without_rewriting_history(report_client):
+    client, app, owner_id = report_client
+    analysis_id = _insert_analysis(app, owner_id)
+    key = UUID(analysis_id.removeprefix("an_"))
+    factory = app.state.auth_runtime.session_factory
+    with factory.begin() as db:
+        row = db.get(Analysis, key)
+        original = row.created_at - timedelta(seconds=4, microseconds=149031)
+        row.finished_at = original
+
+    detail = client.get(f"/api/v1/analyses/{analysis_id}").json()
+    history = client.get("/api/v1/analyses").json()["items"][0]
+    report = client.get(_analysis_url(analysis_id)).json()
+    start = datetime.fromisoformat(report["created_at"])
+    for record in (detail, history, report):
+        assert datetime.fromisoformat(record["completed_at"]) == start
+    assert datetime.fromisoformat(report["generated_at"]) >= start
+    html = client.get(_analysis_url(analysis_id, "html")).text
+    assert html.count(start.isoformat()) >= 2
+    with factory() as db:
+        assert db.get(Analysis, key).finished_at == original
+
+
 def test_json_report_download_is_owner_scoped_and_allowlisted(report_client) -> None:
     client, app, owner_id = report_client
     analysis_id = _insert_analysis(app, owner_id)
@@ -817,6 +840,12 @@ def _inline_pdf_worker(code: str, *arguments: str):
     return build_command
 
 
+@pytest.fixture
+def isolated_pdf_temp(tmp_path, monkeypatch):
+    """Keep cleanup assertions independent of concurrently generated app reports."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+
 def _pdf_temp_directories() -> set[Path]:
     return set(Path(tempfile.gettempdir()).glob("prooftest-pdf-*"))
 
@@ -983,6 +1012,7 @@ def test_pdf_escapes_hostile_strings_and_excludes_source() -> None:
     assert b"excluded diagnostic sentinel" not in pdf
 
 
+@pytest.mark.usefixtures("isolated_pdf_temp")
 def test_pdf_child_timeout_terminates_and_reaps_worker(monkeypatch) -> None:
     temp_directories_before = _pdf_temp_directories()
     original_popen = subprocess.Popen
@@ -1019,6 +1049,7 @@ def test_pdf_child_timeout_terminates_and_reaps_worker(monkeypatch) -> None:
     ).startswith(b"%PDF-")
 
 
+@pytest.mark.usefixtures("isolated_pdf_temp")
 def test_pdf_worker_success_cleans_up_temporary_directory() -> None:
     temp_directories_before = _pdf_temp_directories()
 
@@ -1035,6 +1066,7 @@ def test_pdf_worker_success_cleans_up_temporary_directory() -> None:
     assert _pdf_temp_directories() == temp_directories_before
 
 
+@pytest.mark.usefixtures("isolated_pdf_temp")
 def test_pdf_child_failure_is_reported_and_reaped() -> None:
     temp_directories_before = _pdf_temp_directories()
 
@@ -1057,6 +1089,7 @@ def test_pdf_child_failure_is_reported_and_reaped() -> None:
     ).startswith(b"%PDF-")
 
 
+@pytest.mark.usefixtures("isolated_pdf_temp")
 def test_pdf_worker_receives_minimal_environment_and_parent_is_unchanged(monkeypatch) -> None:
     sentinel_name = "PROOFTEST_PDF_PARENT_SECRET_SENTINEL"
     monkeypatch.setenv(sentinel_name, "synthetic-secret-sentinel")
@@ -1197,6 +1230,7 @@ def test_pdf_worker_concurrency_limit_and_permit_release(monkeypatch) -> None:
     ).startswith(b"%PDF-")
 
 
+@pytest.mark.usefixtures("isolated_pdf_temp")
 def test_pdf_worker_is_terminated_when_parent_is_cancelled(monkeypatch) -> None:
     temp_directories_before = _pdf_temp_directories()
     original_communicate = subprocess.Popen.communicate

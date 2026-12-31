@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Request
@@ -73,10 +72,11 @@ def download_analysis_report(
 
     repository = AnalysisRepository(request.app.state.auth_runtime.session_factory)
     try:
-        analysis = repository.get_completed(parsed_id, principal.user_id)
-        if analysis is None:
+        result = repository.get_completed_with_time(parsed_id, principal.user_id)
+        if result is None:
             return _error_response(404, "analysis_not_found", "The analysis was not found.")
-        report = build_analysis_report(analysis, generated_at=datetime.now(UTC))
+        analysis, generated_at = result
+        report = build_analysis_report(analysis, generated_at=generated_at)
         if report_format == "json":
             body = serialize_json_report(report, max_bytes=MAX_REPORT_BYTES)
             media_type = "application/json"

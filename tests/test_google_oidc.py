@@ -192,7 +192,7 @@ def _consumed(nonce: str, verifier: str | None = None) -> ConsumedOIDCTransactio
     )
 
 
-def test_authorization_url_uses_only_transaction_values_and_openid_scope(signing_keys):
+def test_authorization_url_uses_only_transaction_values_and_profile_scopes(signing_keys):
     provider = _make_provider(_base_handler(signing_keys[1]))
     credentials = _credentials()
 
@@ -205,7 +205,7 @@ def test_authorization_url_uses_only_transaction_values_and_openid_scope(signing
         "client_id": [CLIENT_ID],
         "redirect_uri": [REDIRECT_URI],
         "response_type": ["code"],
-        "scope": ["openid"],
+        "scope": ["openid email profile"],
         "state": [credentials.state],
         "nonce": [credentials.nonce],
         "code_challenge": [credentials.pkce_challenge],
@@ -273,7 +273,7 @@ def test_token_exchange_uses_form_post_and_returns_minimal_identity(signing_keys
 
     assert identity.issuer == CANONICAL_ISSUER
     assert identity.subject == "google-subject-123"
-    assert set(identity.__dict__) == {"issuer", "subject"}
+    assert set(identity.__dict__) == {"issuer", "subject", "name", "email"}
     assert seen["content_type"].startswith("application/x-www-form-urlencoded")
     assert seen["url_query"] == ""
     assert seen["client_id"] == CLIENT_ID
@@ -957,3 +957,19 @@ def test_jwks_response_limit_is_explicit():
     assert MAX_JWKS_BYTES == 256 * 1024
     assert MAX_DISCOVERY_BYTES == 64 * 1024
     assert MAX_TOKEN_RESPONSE_BYTES == 64 * 1024
+
+
+@pytest.mark.parametrize("verified", [False, None, "true", 1])
+def test_google_unverified_email_is_omitted(signing_keys, verified):
+    private_key, jwk = signing_keys
+    nonce = generate_token(32)
+    token = _token(
+        private_key,
+        nonce=nonce,
+        name=["unexpected"],
+        email="test@example.test",
+        email_verified=verified,
+    )
+    identity = _make_provider(_base_handler(jwk))._verify_id_token(token, sha256_digest(nonce))
+    assert identity.email == ""
+    assert identity.name == ""

@@ -5,18 +5,21 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from datetime import UTC, datetime
 from threading import Lock
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
+import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from backend import gemini
 from backend.analysis_engine import (
     AnalysisInputError,
     AnalysisWorkerError,
@@ -37,6 +40,7 @@ from backend.api.schemas import (
     AnalysisHistoryResponse,
     AnalysisRequest,
     AnalysisResponse,
+    AnalysisSourceRequest,
     APIErrorResponse,
     FindingResponse,
     SuggestionResponse,
@@ -52,7 +56,7 @@ from backend.persistence.analyses import (
 from backend.persistence.models import Analysis, Finding
 
 ANALYSIS_PATH = "/api/v1/analyses"
-MAX_REQUEST_BODY_BYTES = 320 * 1024
+MAX_REQUEST_BODY_BYTES = 12 * 1024 * 1024 + 8192
 API_OPERATION_TIMEOUT_SECONDS = 20.0
 router = APIRouter(prefix="/api/v1/analyses", tags=["analyses"], route_class=SessionActivityRoute)
 logger = logging.getLogger(__name__)
@@ -226,13 +230,18 @@ class AnalysisBodyLimitMiddleware:
         if (
             scope["type"] != "http"
             or scope.get("method") != "POST"
-            or scope.get("path") != ANALYSIS_PATH
+            or scope.get("path") not in (ANALYSIS_PATH, ANALYSIS_PATH + "/gemini")
         ):
             await self.app(scope, receive, send)
             return
 
         started_at = time.monotonic()
-        deadline = started_at + API_OPERATION_TIMEOUT_SECONDS
+        budget = (
+            gemini.PROVIDER_TIMEOUT + 15
+            if scope["path"] == ANALYSIS_PATH + "/gemini"
+            else API_OPERATION_TIMEOUT_SECONDS
+        )
+        deadline = started_at + budget
         scope.setdefault("state", {})["analysis_started_at"] = started_at
         scope["state"]["analysis_deadline"] = deadline
         finalization_gate = AnalysisFinalizationGate(deadline)
@@ -516,7 +525,7 @@ async def create_analysis(
                 analysis_id=f"an_{analysis.id}",
                 status="completed",
                 created_at=_utc_timestamp(analysis.created_at),
-                completed_at=_utc_timestamp(analysis.finished_at),
+                completed_at=_utc_timestamp(analysis.completed_at),
                 filename=analysis_request.source.filename,
                 ruff_status=result.ruff_status.value,
                 ruff_message=result.ruff_message,
@@ -648,7 +657,7 @@ def list_analyses(
                 status="completed",
                 filename=record.analysis.source_name or "",
                 created_at=_utc_timestamp(record.analysis.created_at),
-                completed_at=_utc_timestamp(record.analysis.finished_at),
+                completed_at=_utc_timestamp(record.analysis.completed_at),
                 finding_count=record.finding_count,
                 suggestion_count=record.suggestion_count,
                 ruff_status=record.analysis.ruff_status,
@@ -711,7 +720,7 @@ def get_analysis(
             analysis_id=f"an_{analysis.id}",
             status="completed",
             created_at=_utc_timestamp(analysis.created_at),
-            completed_at=_utc_timestamp(analysis.finished_at),
+            completed_at=_utc_timestamp(analysis.completed_at),
             filename=filename,
             ruff_status=analysis.ruff_status,
             ruff_message=analysis.ruff_message,
@@ -753,3 +762,145 @@ def delete_analysis(
         return Response(status_code=204)
     except Exception:
         return _error_response(503, "analysis_unavailable", "Analysis is temporarily unavailable.")
+
+
+@router.post("/gemini")
+async def gemini_review(
+    request: Request,
+    principal: AuthenticatedPrincipal = Depends(get_authenticated_principal),
+    _origin: None = Depends(require_frontend_origin),
+) -> JSONResponse:
+    runtime = request.app.state.auth_runtime
+    try:
+        verification = runtime.csrf.verify(
+            request.cookies.get(SESSION_COOKIE_NAME, ""), request.headers.get("x-csrf-token", "")
+        )
+        if not verification.valid:
+            return _error_response(403, "csrf_invalid", "CSRF validation failed.")
+        key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not key or os.environ.get("PROOFTEST_GEMINI_ENABLED") != "true":
+            return _error_response(503, "ai_disabled", "Gemini is disabled on this server.")
+        if request.headers.get("content-type", "").split(";")[0] != "application/json":
+            raise ValueError
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 49152:
+                raise ValueError
+        data = json.loads(body)
+        if (
+            not isinstance(data, dict)
+            or data.get("consent") is not True
+            or not isinstance(data.get("analysis_id"), str)
+        ):
+            raise ValueError
+        if "requirements" in data and data.get("share_requirements") is not True:
+            raise ValueError
+        aid = _analysis_uuid(data["analysis_id"])
+        if not aid:
+            raise ValueError
+        record = await asyncio.to_thread(
+            AnalysisRepository(runtime.session_factory).get_completed, aid, principal.user_id
+        )
+        if not record:
+            return _error_response(404, "analysis_not_found", "The analysis was not found.")
+        source = AnalysisSourceRequest(
+            kind="text", filename=record.source_name, source_text=data.get("source")
+        )
+        if len(source.source_text.encode()) > 6144:
+            raise ValueError
+        message = gemini.prompt(
+            source.source_text,
+            source.filename.rsplit(".", 1)[1],
+            record.findings,
+            data.get("requirements", ""),
+            repair=data.get("repair") is True,
+        )
+    except (ValueError, RecursionError, UnicodeError):
+        return _error_response(
+            422,
+            "ai_input",
+            "Confirm consent, remove secrets and limit source to 6 KiB and requirements to 2,000 bytes / 20 lines.",
+        )
+    except SQLAlchemyError:
+        return _error_response(503, "ai_unavailable", "Review unavailable.")
+    try:
+        uid = await asyncio.to_thread(
+            gemini.reserve, runtime.session_factory, aid, principal.user_id
+        )
+        if uid is None:
+            return _error_response(
+                429,
+                "ai_limit",
+                "This review was already requested or the AI limit was reached. Failed attempts count. A retry requires a new analysis and available quota.",
+            )
+        usage = None
+        try:
+            review, usage = await gemini.generate(key, message)
+        finally:
+            await asyncio.to_thread(gemini.finish, runtime.session_factory, uid, usage)
+        code = review.corrected_code
+        example = review.example
+        # Only restore escaped breaks if the entire file otherwise matches
+        # a single known strict equality edit. Preserve escapes in strings.
+        original = source.source_text.replace("\r\n", "\n")
+        if source.filename.endswith((".js", ".ts")) and "\n" in original:
+            for op in (" == ", " != "):
+                expected = original.replace(op, op.rstrip() + "= ", 1)
+                if expected != original and code.strip() in {
+                    expected.strip().replace("\n", ""),
+                    expected.strip().replace("\n", r"\n"),
+                    expected.replace("\n", r"\n"),
+                }:
+                    code = expected
+                if expected != original and code.strip() == expected.strip():
+                    # Use exact lines so the model cannot add stray punctuation.
+                    for before, after in zip(original.splitlines(), expected.splitlines()):
+                        if before != after and len(before) <= 180:
+                            example = f"Before: {before.strip()}\nAfter: {after.strip()}"
+                            break
+                    break
+        check = None
+        if code.strip() and code.strip() != source.source_text.strip():
+            corrected = AnalysisSourceRequest(
+                kind="text", filename=source.filename, source_text=code
+            )
+            result = await asyncio.to_thread(
+                analyze_source, corrected.source_text, corrected.filename
+            )
+            check = {
+                "remaining": len(result.findings),
+                "truncated": result.findings_truncated,
+                "incomplete": source.filename.endswith(".py")
+                and result.ruff_status.value != "completed",
+                "issues": [{"line": f.line_number, "title": f.title} for f in result.findings[:10]],
+            }
+        else:
+            code = ""
+        return JSONResponse(
+            {
+                "explanation": review.explanation,
+                "example": example,
+                "corrected_code": code,
+                "check": check,
+            },
+            headers={"Cache-Control": "private, no-store"},
+        )
+    except gemini.ProviderBusy:
+        return _error_response(
+            429,
+            "ai_capacity",
+            "Gemini is at capacity. Your findings are saved. Try a new analysis later.",
+        )
+    except (TimeoutError, httpx.TimeoutException):
+        return _error_response(
+            503,
+            "ai_timeout",
+            "Gemini timed out. Static findings are saved. Start a new analysis to request another review.",
+        )
+    except Exception:
+        return _error_response(
+            503,
+            "ai_unavailable",
+            "Gemini review unavailable. Your static findings are saved. Try a new analysis later to request another review.",
+        )

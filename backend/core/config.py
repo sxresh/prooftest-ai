@@ -5,12 +5,14 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
+import certifi
 from cryptography.fernet import Fernet
 from dotenv import load_dotenv
 from sqlalchemy.engine import make_url
@@ -138,7 +140,7 @@ class Settings:
             _validate_retention_cleanup_batch_size(self.retention_cleanup_batch_size)
             if not isinstance(self.environment, str) or not self.environment.strip():
                 raise SettingsConfigurationError("Authentication runtime configuration is invalid")
-            _validate_database_url(self.database_url, self.environment)
+            validated_database_url(self.database_url, self.environment)
             require_https = self.environment.casefold() in {"prod", "production"}
             validated_origins = tuple(
                 _validate_frontend_origin(origin, require_https=require_https)
@@ -210,7 +212,38 @@ def _parse_frontend_origins(raw: str, *, require_https: bool) -> tuple[str, ...]
     return origins
 
 
-def _validate_database_url(value: str | None, environment: str) -> None:
+def migration_database_url() -> str:
+    """Validate only the migration connection, without initializing authentication."""
+    if "DATABASE_URL" not in os.environ and "PROOFTEST_ENVIRONMENT" not in os.environ:
+        load_dotenv(PROJECT_ROOT / ".env", override=False)
+    url = os.environ.get("DATABASE_URL", "")
+    environment = os.environ.get("PROOFTEST_ENVIRONMENT", "development").strip().casefold()
+    if not environment:
+        raise SettingsConfigurationError("PROOFTEST_ENVIRONMENT is empty")
+    return migration_target(url, os.environ.get("MIGRATION_DATABASE_URL"), environment)
+
+
+def migration_target(url: str, direct: str | None, environment: str) -> str:
+    runtime = validated_database_url(url, environment)
+    app = make_url(runtime)
+    if not is_neon_host(app.host):
+        if direct is not None:
+            raise SettingsConfigurationError("MIGRATION_DATABASE_URL requires Neon")
+        return runtime
+    target = validated_database_url(direct, environment) if direct is not None else runtime
+    db = make_url(target)
+    endpoint, region = app.host.split(".", 1)
+    expected = endpoint.removesuffix("-pooler") + "." + region
+    if (db.host, db.database, db.port or 5432) != (expected, app.database, app.port or 5432):
+        raise SettingsConfigurationError("Use the matching direct Neon migration endpoint")
+    return target
+
+
+def is_neon_host(host: str | None) -> bool:
+    return bool(re.fullmatch(r"ep-[a-z0-9-]+(?:\.[a-z0-9-]+)+\.neon\.tech", host or ""))
+
+
+def validated_database_url(value: str | None, environment: str) -> str:
     if not isinstance(value, str) or not value or value != value.strip():
         raise SettingsConfigurationError("DATABASE_URL is missing or invalid")
     try:
@@ -224,6 +257,29 @@ def _validate_database_url(value: str | None, environment: str) -> None:
     except (ArgumentError, TypeError, ValueError):
         raise SettingsConfigurationError("DATABASE_URL is missing or invalid") from None
     production = environment.casefold() in {"prod", "production"}
+    if is_neon_host(parsed.host):
+        params = parse_qsl(value.partition("?")[2], keep_blank_values=True)
+        if (
+            parsed.drivername not in {"postgresql", "postgresql+psycopg"}
+            or not parsed.username
+            or not parsed.password
+            or not re.fullmatch(r"[a-zA-Z0-9_.-]+", parsed.database or "")
+            or parsed.port not in {None, 5432}
+            or len(params) != len(parsed.query)
+            or set(parsed.query) - {"sslmode", "sslrootcert", "channel_binding"}
+            or parsed.query.get("sslmode", "require") not in {"require", "verify-full"}
+            or parsed.query.get("channel_binding", "require") != "require"
+            or parsed.query.get("sslrootcert", "system") not in {"system", certifi.where()}
+        ):
+            raise SettingsConfigurationError("Invalid Neon connection settings")
+        return parsed.set(
+            drivername="postgresql+psycopg",
+            query={
+                "sslmode": "verify-full",
+                "sslrootcert": certifi.where(),
+                "channel_binding": "require",
+            },
+        ).render_as_string(hide_password=False)
     verified_rds_tls = (
         parsed.query.get("sslmode") == "verify-full"
         and parsed.query.get("sslrootcert") == "/etc/ssl/certs/rds-global-bundle.pem"
@@ -236,6 +292,7 @@ def _validate_database_url(value: str | None, environment: str) -> None:
         or (production and not verified_rds_tls)
     ):
         raise SettingsConfigurationError("DATABASE_URL is missing or invalid")
+    return value
 
 
 def _validate_frontend_origin(value: str, *, require_https: bool) -> str:

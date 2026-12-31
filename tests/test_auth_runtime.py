@@ -399,7 +399,10 @@ def test_lifespan_starts_and_stops_retention_loop_before_engine_disposal(monkeyp
     disposed = False
     original_dispose = engine.dispose
 
-    async def wait_for_shutdown(factory, _interval_seconds, stop_event, _batch_size) -> None:
+    async def wait_for_shutdown(
+        factory, _interval_seconds, stop_event, _batch_size, profiles
+    ) -> None:
+        assert profiles is app_holder["app"].state.auth_runtime.profiles
         received_factories.append(factory)
         started.set()
         await stop_event.wait()

@@ -505,7 +505,7 @@ def test_source_limit_returns_413(analysis_client) -> None:
             "source": {
                 "kind": "text",
                 "filename": "sample.py",
-                "source_text": "x" * (256 * 1024 + 1),
+                "source_text": "x" * (2 * 1024 * 1024 + 1),
             }
         },
     )
@@ -1281,6 +1281,37 @@ def test_renewal_storage_error_preserves_completed_write(analysis_client, monkey
     assert "sensitive database details" not in caplog.text
 
 
+def test_analysis_timestamps_use_database_time_across_clock_skew(analysis_client, monkeypatch):
+    client, app, _ = analysis_client
+    clock = datetime.now(UTC) + timedelta(seconds=10)
+    start = clock
+    monkeypatch.setattr(
+        "backend.persistence.analyses._database_now",
+        lambda _db: literal(clock, type_=DateTime(timezone=True)),
+    )
+
+    def analyze(*args):
+        nonlocal clock
+        clock += timedelta(milliseconds=250)
+        return _valid_result()
+
+    monkeypatch.setattr("backend.api.analyses.analyze_source", analyze)
+    created = _post(client)
+    assert created.status_code == 201
+    result = created.json()
+    assert datetime.fromisoformat(result["created_at"]) == start
+    assert datetime.fromisoformat(result["completed_at"]) == clock
+    with app.state.auth_runtime.session_factory() as db:
+        row = db.scalar(select(Analysis))
+        assert row.finished_at.replace(tzinfo=UTC) == clock
+        assert row.retention_expires_at - row.finished_at == timedelta(days=30)
+    clock += timedelta(seconds=1)
+    path = "/api/v1/analyses/" + result["analysis_id"]
+    report = client.get(path + "/reports/json").json()
+    assert datetime.fromisoformat(report["generated_at"]) == clock
+    assert datetime.fromisoformat(report["completed_at"]) == start + timedelta(milliseconds=250)
+
+
 def test_idle_renewal_only_after_successful_activity(analysis_client, monkeypatch) -> None:
     client, app, _ = analysis_client
     runtime = app.state.auth_runtime
@@ -1492,3 +1523,327 @@ def test_stale_processing_attempt_is_retained_as_failed_and_counted(analysis_cli
         assert failed.error_code == "analysis_abandoned"
         assert failed.retention_expires_at - failed.finished_at == timedelta(hours=24)
         assert db.get(Analysis, admission.analysis_id).status == "processing"
+
+
+@pytest.mark.parametrize(
+    "ext,bad,good",
+    [
+        ("py", "if True", "if True: pass"),
+        ("java", "class A {", "class A {}"),
+        ("c", "int a = ;", "int a = 1;"),
+        ("cpp", "int a = ;", "int a = 1;"),
+        ("js", "const x = ;", "const x = 1;"),
+        ("ts", "let x: number = ;", "let x: number = 1;"),
+        ("go", "package main\nfunc main(){", "package main\nfunc main(){}\n"),
+    ],
+)
+def test_cloud_review(analysis_client, monkeypatch, ext, bad, good):
+    from backend import gemini
+
+    client, _, _ = analysis_client
+    result = _post(
+        client, {"source": {"kind": "text", "filename": "sample." + ext, "source_text": bad}}
+    )
+    payload = {"analysis_id": result.json()["analysis_id"], "source": bad, "consent": True}
+
+    def send(**changes):
+        return client.post(
+            "/api/v1/analyses/gemini",
+            json={**payload, **changes},
+            headers=_analysis_security_headers(client),
+        )
+
+    monkeypatch.setenv("PROOFTEST_GEMINI_ENABLED", "false")
+    assert send().status_code == 503
+    monkeypatch.setenv("PROOFTEST_GEMINI_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-test-provider-key")
+
+    async def generate(key, message):
+        assert "issues" in message and "sample." not in message
+        return gemini.Review(explanation="Fix syntax", example=good, corrected_code=good), {}
+
+    monkeypatch.setattr(gemini, "generate", generate)
+    assert send(consent=False).status_code == 422
+    assert send(source="password = 'private'").status_code == 422
+    assert send(source="a" * 6145).status_code == 422
+    response = send()
+    assert response.status_code == 200, response.text
+    assert response.json()["check"]["remaining"] == 0
+    assert response.json()["corrected_code"] == good
+    assert send().status_code == 429
+
+
+@pytest.mark.parametrize(
+    "mode", ["success", "timeout", "blocked", "truncated", "malformed", "secret"]
+)
+def test_gemini_wire(monkeypatch, mode):
+    import json
+
+    from backend import gemini
+
+    original = httpx.AsyncClient
+
+    def fake(request):
+        assert request.headers["x-goog-api-key"] == "test-only-key"
+        assert request.url.query == b""
+        assert json.loads(request.content)["generationConfig"]["maxOutputTokens"] == 800
+        if mode == "timeout":
+            raise httpx.ReadTimeout("timeout")
+        if mode == "blocked":
+            return httpx.Response(200, json={"candidates": []})
+        reply = {
+            "explanation": "Missing colon",
+            "example": "if ok: pass",
+            "corrected_code": "if ok: pass",
+        }
+        if mode == "secret":
+            reply["corrected_code"] = "password='abc'"
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "finishReason": "MAX_TOKENS" if mode == "truncated" else "STOP",
+                        "content": {
+                            "parts": [{"text": "{}" if mode == "malformed" else json.dumps(reply)}]
+                        },
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(fake), **kw)
+    )
+    task = gemini.generate("test-only-key", "review")
+    if mode == "success":
+        assert asyncio.run(task)[0].corrected_code == "if ok: pass"
+    else:
+        with pytest.raises((httpx.ReadTimeout, ValueError, IndexError)):
+            asyncio.run(task)
+
+
+def test_gemini_failure_is_private(analysis_client, monkeypatch):
+    from backend import gemini
+
+    client, _, _ = analysis_client
+    aid = _post(client).json()["analysis_id"]
+    monkeypatch.setenv("PROOFTEST_GEMINI_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+
+    async def fail(*args):
+        raise TimeoutError("private-provider-data")
+
+    monkeypatch.setattr(gemini, "generate", fail)
+    payload = {"analysis_id": aid, "source": "pass", "consent": True}
+    url = "/api/v1/analyses/gemini"
+    assert client.post(url, json=payload, headers={"Origin": ORIGIN}).status_code == 403
+    response = client.post(url, json=payload, headers=_analysis_security_headers(client))
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "ai_timeout"
+    retry = client.post(url, json=payload, headers=_analysis_security_headers(client))
+    assert retry.status_code == 429
+    assert "Failed attempts count" in retry.text
+    assert "private-provider-data" not in response.text
+    assert client.get("/api/v1/analyses/" + aid).status_code == 200
+
+
+@pytest.mark.parametrize("separator", [r"\n", ""])
+def test_cloud_escaped_lines(analysis_client, monkeypatch, separator):
+    from backend import gemini
+
+    client, _, _ = analysis_client
+    bad = 'const s = "\\n";\nif (s == "x") {}\n'
+    good = bad.replace(" == ", " === ")
+    result = _post(client, {"source": {"kind": "text", "filename": "s.js", "source_text": bad}})
+    monkeypatch.setenv("PROOFTEST_GEMINI_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-test-provider-key")
+
+    async def generate(*args):
+        return gemini.Review(
+            explanation="Strict equality",
+            example=good,
+            corrected_code=good.replace("\n", separator),
+        ), {}
+
+    monkeypatch.setattr(gemini, "generate", generate)
+    response = client.post(
+        "/api/v1/analyses/gemini",
+        json={"analysis_id": result.json()["analysis_id"], "source": bad, "consent": True},
+        headers=_analysis_security_headers(client),
+    )
+    assert response.json()["corrected_code"] == good
+    assert response.json()["check"]["remaining"] == 0
+    assert response.json()["example"] == 'Before: if (s == "x") {}\nAfter: if (s === "x") {}'
+
+
+def test_requirements_need_separate_permission(analysis_client, monkeypatch):
+    from backend import gemini
+
+    client, _, _ = analysis_client
+    aid = _post(client).json()["analysis_id"]
+    monkeypatch.setenv("PROOFTEST_GEMINI_ENABLED", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
+
+    async def generate(key, message):
+        assert "Return zero" in message and "uncertain" in message
+        return gemini.Review(explanation="Uncertain", example="0", corrected_code=""), {}
+
+    monkeypatch.setattr(gemini, "generate", generate)
+    body = {"analysis_id": aid, "source": "pass", "consent": True, "requirements": "Return zero"}
+
+    def send(**options):
+        return client.post(
+            "/api/v1/analyses/gemini",
+            json={**body, **options},
+            headers=_analysis_security_headers(client),
+        )
+
+    assert send().status_code == 422
+    for invalid in ([], "x" * 2001, "x\n" * 21, "password=sample"):
+        assert send(share_requirements=True, requirements=invalid).status_code == 422
+    assert send(share_requirements=True).status_code == 200
+
+
+def test_local_python_contract(analysis_client, monkeypatch):
+    from backend.api import python_tests as sandbox
+
+    client, app, _ = analysis_client
+    aid = _post(client).json()["analysis_id"]
+    calls = []
+    monkeypatch.setattr(sandbox, "_recent", sandbox.deque())
+
+    def check(source, stdin, expected):
+        calls.append((source, stdin, expected))
+        return {"status": "passed", "stdout": "ok"}
+
+    monkeypatch.setattr(sandbox, "run_case", check)
+    endpoint = "/api/v1/analyses/python-tests"
+    payload = {
+        "analysis_id": aid,
+        "consent": True,
+        "draft": "print('ok')",
+        "cases": [{"stdin": "", "expected": "ok"}],
+    }
+
+    def send(**changes):
+        return client.post(
+            endpoint, json={**payload, **changes}, headers=_analysis_security_headers(client)
+        )
+
+    monkeypatch.delenv("PROOFTEST_LOCAL_PYTHON", raising=False)
+    assert send().status_code == 403
+    monkeypatch.setenv("PROOFTEST_LOCAL_PYTHON", "1")
+    assert send().status_code == 403
+    monkeypatch.setattr(sandbox, "is_local", lambda _: True)
+    app.state.local_python = False
+    assert send().status_code == 403
+    app.state.local_python = True
+    assert client.post(endpoint, json=payload, headers={"Origin": ORIGIN}).status_code == 403
+    assert send(consent=False).status_code == 422
+    assert send(consent=1).status_code == 422
+    assert send(cases=[]).status_code == 422
+    assert send(cases=payload["cases"] * 6).status_code == 422
+    assert send(draft="x" * 32769).status_code == 422
+    assert send(analysis_id="an_00000000-0000-0000-0000-000000000000").status_code == 404
+    assert not calls
+    result = send()
+    assert result.status_code == 200
+    assert result.json()["results"][0]["status"] == "passed"
+    assert len(result.json()["draft_sha256"]) == 64
+    assert calls == [("print('ok')", "", "ok")]
+
+
+def test_python_verification_rate_and_concurrency(monkeypatch):
+    from backend.api import python_tests as sandbox
+
+    job = sandbox.Verification(
+        analysis_id="example",
+        consent=True,
+        draft="pass",
+        cases=[{"stdin": "", "expected": ""}],
+    )
+    monkeypatch.setattr(sandbox, "_recent", sandbox.deque([sandbox.time.monotonic()] * 15))
+    monkeypatch.setattr(sandbox, "run_case", lambda *_: pytest.fail("unexpected execution"))
+    assert sandbox.verify(job) is None
+    sandbox._recent.clear()
+    with sandbox._gate:
+        assert sandbox.verify(job) is None
+
+
+def test_python_local_boundary():
+    from starlette.requests import Request
+
+    from backend.api.python_tests import is_local
+
+    local = {
+        "type": "http",
+        "client": ("127.0.0.1", 50000),
+        "headers": [(b"origin", b"http://localhost:5173")],
+    }
+    assert is_local(Request(local))
+    assert not is_local(Request({**local, "client": ("192.0.2.1", 50000)}))
+    assert not is_local(Request({**local, "headers": [(b"origin", b"https://example.org")]}))
+    assert not is_local(
+        Request({**local, "headers": [*local["headers"], (b"forwarded", b"for=x")]})
+    )
+
+
+def test_remote_worker_contract(analysis_client, monkeypatch):
+    from backend.api import python_tests as sandbox
+
+    client, app, _ = analysis_client
+    aid = _post(client).json()["analysis_id"]
+    monkeypatch.setenv("PROOFTEST_ISOLATED_WORKER", "1")
+    monkeypatch.delenv("PROOFTEST_LOCAL_PYTHON", raising=False)
+    monkeypatch.setattr(sandbox, "verify", lambda *_: pytest.fail("local fallback"))
+    endpoint = "/api/v1/analyses/code-tests"
+    payload = {
+        "analysis_id": aid,
+        "consent": True,
+        "draft": "print('ok')",
+        "cases": [{"stdin": "", "expected": "ok"}],
+    }
+    calls = []
+
+    async def unavailable(job, language, user, request):
+        calls.append(language)
+        raise RuntimeError
+
+    monkeypatch.setattr(sandbox, "verify_remote", unavailable)
+    assert client.post(endpoint, json=payload, headers={"Origin": ORIGIN}).status_code == 403
+    headers = _analysis_security_headers(client)
+    assert client.post(endpoint, json=payload, headers=headers).status_code == 503
+    credential = "GOCSPX-" + "x" * 32
+    for field in ({"draft": credential}, {"cases": [{"stdin": credential, "expected": ""}]}):
+        response = client.post(endpoint, json={**payload, **field}, headers=headers)
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "sensitive_input"
+        assert credential not in response.text
+    for failure, code, retry in (
+        (sandbox.WorkerQuota, "sandbox_quota", "60"),
+        (sandbox.WorkerBusy, "busy", "5"),
+    ):
+
+        async def refused(*args, reason=failure):
+            raise reason
+
+        monkeypatch.setattr(sandbox, "verify_remote", refused)
+        response = client.post(endpoint, json=payload, headers=headers)
+        assert response.status_code == 429
+        assert response.json()["error"]["code"] == code
+        assert response.headers["retry-after"] == retry
+    monkeypatch.setattr(sandbox, "verify_remote", unavailable)
+    runtime = app.state.auth_runtime
+    with runtime.session_factory.begin() as db:
+        other = User(oidc_issuer="https://issuer.example", oidc_subject="other-worker-user")
+        db.add(other)
+        db.flush()
+        other_id = other.id
+    session = runtime.sessions.create_session(other_id)
+    client.cookies.set(
+        SESSION_COOKIE_NAME, session.session_token, domain="app.example.test", path="/"
+    )
+    headers = {"Origin": ORIGIN, "X-CSRF-Token": session.csrf_token}
+    assert client.post(endpoint, json=payload, headers=headers).status_code == 404
+    assert calls == ["py"]

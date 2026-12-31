@@ -3,8 +3,10 @@
 import io
 import json
 import multiprocessing
+import os
 import shutil
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -157,7 +159,10 @@ def test_ruff_finding_is_normalized_and_temp_file_is_cleaned(
     assert not captured["source_path"].parent.exists()
 
 
-@pytest.mark.skipif(shutil.which("ruff") is None, reason="Ruff executable is unavailable")
+@pytest.mark.skipif(
+    shutil.which(analysis_engine._ruff_command("ruff")) is None,
+    reason="Ruff executable is unavailable",
+)
 def test_installed_ruff_reports_a_real_finding() -> None:
     result = analyze_source("import os\n")
 
@@ -590,3 +595,13 @@ def test_ruff_cleanup_handoff_owns_blocked_reader_and_all_resources(
     assert not owned_reader.is_alive()
     assert process.stdout.closed
     assert not Path(process.cwd).exists()
+
+
+def test_ruff_without_shell_activation(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python"))
+    cli = tmp_path / ("ruff.exe" if os.name == "nt" else "ruff")
+    assert analysis_engine._ruff_command("ruff") == "ruff"
+    cli.touch()
+    assert analysis_engine._ruff_command("ruff") == str(cli)
+    assert analysis_engine._ruff_command("custom") == "custom"

@@ -258,3 +258,34 @@ def test_principal_dependency_exposes_only_user_id(csrf_context):
     assert response.status_code == 200
     assert response.json() == {"user_id": str(user_id), "fields": ["user_id"]}
     assert credentials.session_token not in response.text
+
+
+def test_device_profile_key_requires_session_and_omits_identity(csrf_context):
+    client, app, credentials, user_id = csrf_context
+    response = client.get("/auth/profile-key")
+    assert response.status_code == 200
+    assert "no-store" in response.headers["cache-control"]
+    assert set(response.json()) == {"key", "google"}
+    assert response.json()["google"] == {}
+    assert len(bytes.fromhex(response.json()["key"])) == 32
+    assert str(user_id) not in response.text
+    assert client.get("/auth/profile-key").json() == response.json()
+    client.cookies.clear()
+    assert client.get("/auth/profile-key").status_code == 401
+
+
+def test_profile_display_is_scoped_to_session_and_expires(monkeypatch):
+    from backend.security import session_profiles
+
+    monkeypatch.setattr(session_profiles, "monotonic", lambda: 1)
+    profiles = session_profiles.SessionProfiles()
+    profiles.put("session-a", "Alice", "alice@example.test")
+    profiles.put("session-b", "Bob", "")
+    assert profiles.get("session-a")["name"] == "Alice"
+    assert profiles.get("session-c") == {}
+    profiles.remove("session-a")
+    assert profiles.get("session-a") == {}
+    assert profiles.get("session-b")["name"] == "Bob"
+    monkeypatch.setattr(session_profiles, "monotonic", lambda: 86401)
+    profiles.purge_expired()
+    assert profiles.get("session-b") == {}

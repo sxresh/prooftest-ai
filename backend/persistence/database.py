@@ -6,11 +6,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session as ORMSession
 from sqlalchemy.orm import sessionmaker
 
-from backend.core.config import Settings, get_settings
+from backend.core.config import Settings, get_settings, is_neon_host, validated_database_url
 
 
 class DatabaseConfigurationError(RuntimeError):
@@ -23,13 +24,25 @@ class DatabaseConnectionError(RuntimeError):
 
 def create_database_engine(settings: Settings | None = None) -> Engine:
     """Create a SQLAlchemy engine without connecting or creating tables."""
-    database_url = (settings or get_settings()).database_url
+    config = settings or get_settings()
+    database_url = config.database_url
     if not database_url:
         raise DatabaseConfigurationError("DATABASE_URL is required for PostgreSQL access.")
 
     try:
+        database_url = validated_database_url(database_url, config.environment)
+        host = make_url(database_url).host
+        options = {}
+        if is_neon_host(host):
+            args = {"connect_timeout": 10}
+            if host.split(".")[0].endswith("-pooler"):
+                args["prepare_threshold"] = None
+            options = dict(
+                connect_args=args, pool_size=2, max_overflow=3, pool_timeout=10, pool_recycle=300
+            )
         return create_engine(
             database_url,
+            **options,
             pool_pre_ping=True,
             hide_parameters=True,
         )
