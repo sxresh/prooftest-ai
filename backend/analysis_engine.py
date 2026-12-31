@@ -198,6 +198,28 @@ def _ast_worker(source: str, source_name: str, max_findings: int, sender: Any) -
             pass
 
 
+_parser_method = "spawn"
+
+
+def warm_parser():
+    """Start a clean Linux fork server before importing the web application."""
+    global _parser_method
+    if sys.platform != "linux":
+        return
+    ctx = multiprocessing.get_context("forkserver")
+    ctx.set_forkserver_preload(["backend.analysis_engine"])
+    probe = ctx.Process(target=os.getpid)
+    probe.start()
+    probe.join(30)
+    if probe.exitcode != 0:
+        if probe.is_alive():
+            probe.kill()
+            probe.join()
+        raise RuntimeError("Parser startup failed")
+    probe.close()
+    _parser_method = "forkserver"
+
+
 def _parse_in_worker(
     source: str,
     source_name: str,
@@ -206,7 +228,7 @@ def _parse_in_worker(
     deadline: float,
 ) -> _AstResult:
     ast_deadline = min(deadline, _monotonic() + config.ast_timeout_seconds)
-    context = multiprocessing.get_context("spawn")
+    context = multiprocessing.get_context(_parser_method)
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(
         target=_ast_worker,

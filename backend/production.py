@@ -4,16 +4,19 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-import uvicorn
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
-from cryptography.hazmat.primitives.serialization import load_ssh_private_key, load_ssh_public_key
 
-from backend.api.app import validate_production_worker
-from backend.preview import make_preview, preview_settings
-
-
+# Spawned AST workers re-import this module under the analysis deadline.
 def install_identity(source: Path, target: Path):
     """Convert runtime mounts into owner-only files for the non-root OpenSSH client."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
+    from cryptography.hazmat.primitives.serialization import (
+        load_ssh_private_key,
+        load_ssh_public_key,
+    )
+
     info = target.lstat()
     if (
         target.is_symlink()
@@ -41,6 +44,9 @@ def install_identity(source: Path, target: Path):
 
 
 def application():
+    from backend.api.app import validate_production_worker
+    from backend.preview import make_preview, preview_settings
+
     settings = preview_settings(os.environ, full=True)
     install_identity(Path("/etc/secrets"), Path("/etc/prooftest"))
     validate_production_worker()
@@ -48,6 +54,12 @@ def application():
 
 
 if __name__ == "__main__":
+    from backend.analysis_engine import warm_parser
+
+    warm_parser()
+
+    import uvicorn
+
     try:
         app = application()
     except Exception:

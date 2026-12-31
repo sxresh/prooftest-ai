@@ -57,3 +57,42 @@ def test_build_contexts_match():
     assert rules == (root / "Dockerfile.render.dockerignore").read_text()
     for name in ("**/.env*", "**/worker_key", "**/modal.toml", "**/*.pem"):
         assert name in rules.splitlines()
+
+
+def test_spawned_parser_does_not_import_web_application():
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import backend.production, sys; "
+            "assert not {'backend.api.app', 'backend.preview', 'uvicorn'} & sys.modules.keys()",
+        ],
+        check=True,
+    )
+
+
+def test_linux_parser_reuses_server_but_isolates_jobs():
+    import subprocess
+    import sys
+
+    if sys.platform != "linux":
+        pytest.skip("Linux production parser")
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import time
+from backend.analysis_engine import warm_parser, _parse_in_worker, AnalysisConfig
+warm_parser()
+for code, expected in [('if :', True), ('print(1)', False)]:
+    result = _parse_in_worker(code, 'test.py', AnalysisConfig(), deadline=time.monotonic()+5)
+    assert bool(result.syntax_error) == expected
+""",
+        ],
+        check=True,
+        timeout=60,
+    )
