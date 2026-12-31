@@ -80,9 +80,9 @@ function render(component, { route = "/", authenticatedApp = false, props = {} }
 
 test("landing page describes implemented static analysis without fabricated findings", () => {
   const html = render(screens.LandingPage);
-  assert.match(html, /PYTHON STATIC ANALYSIS/);
+  assert.match(html, /STATIC ANALYSIS · 7 LANGUAGES/);
   assert.match(html, /Python AST and Ruff/);
-  assert.match(html, /One selected Python file/);
+  for (const section of ["technology","transparency","how-it-works"]) assert.ok(html.includes(`id="${section}"`));
   assert.doesNotMatch(html, /Example finding|parser\.py:12|AST101/);
   assert.doesNotMatch(html, /window-dots|preview-window|SAMPLE PREVIEW/);
 });
@@ -91,7 +91,7 @@ test("how-it-works page renders its analysis steps", () => {
   const html = render(screens.HowItWorksPage, { route: "/how-it-works" });
   assert.match(html, /Understand the code/);
   assert.match(html, /Python AST parses the source/);
-  assert.match(html, /10,000 lines maximum/);
+  assert.match(html, /50,000 lines maximum/);
   assert.match(html, /never imported or executed/);
 });
 
@@ -99,6 +99,8 @@ test("login page retains the Google sign-in action and security information", ()
   const html = render(screens.LoginPage, { route: "/login" });
   assert.match(html, /Continue with Google/);
   assert.match(html, /securely with your Google account/);
+  assert.match(html, /What Google shares/);
+  assert.match(html, /verified email/);
 });
 
 test("workspace navigation links only to implemented destinations", () => {

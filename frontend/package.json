@@ -16,7 +16,10 @@
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.5",
+    "@zip.js/zip.js": "^2.31.0",
     "lucide-react": "^1.73.0",
+    "monaco-editor": "^0.58.0",
+    "pdfmake": "^0.2.23",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router": "^8.5.1",
@@ -25,10 +28,16 @@
   "devDependencies": {
     "@playwright/test": "1.66.1",
     "@types/node": "^24.19.2",
+    "@types/pdfmake": "^0.2.13",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.1.2",
     "typescript": "~7.0.2",
     "vite": "^8.3.6"
+  },
+  "overrides": {
+    "monaco-editor": {
+      "dompurify": "3.5.2"
+    }
   }
 }

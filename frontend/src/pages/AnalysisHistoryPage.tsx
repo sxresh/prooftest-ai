@@ -103,7 +103,7 @@ export function AnalysisHistoryPage() {
   const columns: DataTableColumn<AnalysisHistoryItem>[] = [
     {
       key: "file",
-      header: "Python file",
+      header: "Source file",
       render: (item) => <span className="history-table-file"><span className="history-file-mark" aria-hidden="true"><FileCode2 size={16} /></span><span><strong title={item.filename}>{item.filename}</strong><small>Completed {historyDateLabel(item.completed_at)}</small></span></span>,
     },
     {
@@ -118,8 +118,8 @@ export function AnalysisHistoryPage() {
     },
     {
       key: "ruff",
-      header: "Ruff",
-      render: (item) => <span className="history-table-status">{ruffStatusLabel(item.ruff_status)}{item.findings_truncated && <small>Truncated</small>}</span>,
+      header: "Engine",
+      render: (item) => <span className="history-table-status">{item.filename.endsWith(".py")?"Ruff · "+ruffStatusLabel(item.ruff_status):"Tree-sitter"}{item.findings_truncated && <small>Truncated</small>}</span>,
     },
     {
       key: "assistance",
@@ -149,7 +149,7 @@ export function AnalysisHistoryPage() {
         <div>
           <p className="eyebrow">PERSONAL WORKSPACE <span className="heading-separator">/</span> ARCHIVE</p>
           <h1>Analysis history</h1>
-          <p>Review completed Python analyses and remove records you no longer need.</p>
+          <p>Review completed analyses and remove records you no longer need.</p>
         </div>
         <Link className="button button-orange" to="/app/new-analysis"><FileCode2 size={16} /> New analysis <ArrowRight size={15} /></Link>
       </header>
@@ -169,13 +169,13 @@ export function AnalysisHistoryPage() {
       {state.status === "ready" && state.items.length === 0 && (
         <section className="history-state history-empty">
           <span className="history-state-icon"><FileCode2 size={19} /></span>
-          <div><p className="eyebrow">YOUR ARCHIVE</p><h2>No analyses yet</h2><p>Completed analyses will appear here so you can revisit their results.</p><Link className="text-link" to="/app/new-analysis">Analyze a Python file <ArrowRight size={15} /></Link></div>
+          <div><p className="eyebrow">YOUR ARCHIVE</p><h2>No analyses yet</h2><p>Completed analyses will appear here so you can revisit their results.</p><Link className="text-link" to="/app/new-analysis">Analyze a source file <ArrowRight size={15} /></Link></div>
         </section>
       )}
       {state.status === "ready" && state.items.length > 0 && (
         <section className="history-section" aria-labelledby="history-list-heading">
           <div className="history-section-heading"><div><p className="eyebrow">SAVED ANALYSES</p><h2 id="history-list-heading">Your history</h2></div>{state.isRefreshing && <span className="history-refreshing" role="status">Refreshing…</span>}</div>
-          <DataTable caption="Saved Python analyses" columns={columns} rowKey={(item) => item.analysis_id} rows={state.items} />
+          <DataTable caption="Saved analyses" columns={columns} rowKey={(item) => item.analysis_id} rows={state.items} />
           {state.moreError && <div className="history-more-error" role="alert"><span>{state.moreError}</span><button className="history-secondary-button" onClick={() => void loadMore()} type="button">Retry</button></div>}
           {state.nextCursor !== null && <button className="history-load-more" disabled={state.moreStatus === "loading"} onClick={() => void loadMore()} type="button">{state.moreStatus === "loading" ? <><span className="button-spinner" /> Loading more…</> : "Load more"}</button>}
         </section>

@@ -1,3 +1,6 @@
+import {traceRequirements} from "../lib/requirements";
+import {RepairPanel} from "../components/RepairPanel";
+import {language,explain} from "../lib/repairs";
 import { AlertTriangle, ArrowLeft, Braces, Check, Clock3, Code2, FileCode2, FileText, ShieldAlert } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
@@ -69,7 +72,7 @@ function formatTimestamp(value: string): string {
 }
 
 export function AnalysisResultsPage({ response, showHistoryLink = false }: { response?: AnalysisResponse; showHistoryLink?: boolean }) {
-  const { analysisResponse: inMemoryResponse } = useAnalysisResult();
+  const { analysisResponse: inMemoryResponse,original,requirements,project } = useAnalysisResult();
   const analysisResponse = response ?? inMemoryResponse;
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("all");
   const [downloadingFormats, setDownloadingFormats] = useState<Set<ReportFormat>>(() => new Set());
@@ -143,7 +146,7 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
         <div>
           <p className="eyebrow">{showHistoryLink ? "SAVED ANALYSIS" : "ANALYSIS RESULTS"}</p>
           <h1 ref={pageHeadingRef} tabIndex={-1}>{analysisResponse.filename}</h1>
-          <p>Static analysis report. Submitted Python was inspected, never executed.</p>
+          <p>Static analysis report. Static checks did not run this code. Sandbox verification is separate.</p>
         </div>
         <div className="results-header-actions">
           {showHistoryLink && <Link className="results-new-analysis" to="/app/history"><ArrowLeft aria-hidden="true" size={16} /> Back to history</Link>}
@@ -162,8 +165,8 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
           ))}
         </div>
         <div className="results-ruff" data-status={analysisResponse.ruff_status}>
-          <span>Ruff</span>
-          <strong>{ruffStatusLabel(analysisResponse.ruff_status)}</strong>
+          <span>{language(analysisResponse.filename)==="Python"?"Ruff":"Tree-sitter"}</span>
+          <strong>{language(analysisResponse.filename)==="Python"?ruffStatusLabel(analysisResponse.ruff_status):"Completed"}</strong>
           {analysisResponse.ruff_message && <p>{analysisResponse.ruff_message}</p>}
         </div>
       </section>
@@ -263,6 +266,9 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
                       {syntaxFinding && <span className="syntax-finding-label">Syntax error</span>}
                     </div>
                     <p className="finding-message">{finding.message}</p>
+                    <details className="pt-explain"><summary>Explain &amp; show example</summary>
+                      <p>{explain(finding)[0]}</p><pre>{explain(finding)[1]}</pre>
+                    </details>
                     <div className="finding-metadata">
                       <code>{finding.rule_id}</code>
                       <span>{finding.origin}</span>
@@ -278,21 +284,16 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
         )}
       </section>
 
-      <section aria-labelledby="suggestions-title" className="results-secondary-section">
-        <div className="results-secondary-heading"><p className="eyebrow">OPTIONAL AI ASSISTANCE</p><h2 id="suggestions-title">Suggestions <span>{analysisResponse.suggestions.length}</span></h2></div>
-        {analysisResponse.suggestions.length === 0 ? (
-          <p className="results-secondary-empty">No suggestions were returned for this analysis.</p>
-        ) : (
-          <ol className="results-suggestions-list">
-            {analysisResponse.suggestions.map((suggestion) => <li key={suggestion.suggestion_id}><p>{suggestion.text}</p><span>Advisory · {suggestion.model_identifier}</span></li>)}
-          </ol>
-        )}
-      </section>
-      <section aria-labelledby="ai-assistance-title" className="results-ai-summary">
-        <div className="results-secondary-heading"><p className="eyebrow">ASSISTANCE STATUS</p><h2 id="ai-assistance-title">AI assistance</h2></div>
-        <p>Status: <strong>{analysisResponse.ai_assistance.status.replaceAll("_", " ")}</strong></p>
-        {analysisResponse.ai_assistance.code && <p>Backend code: <code>{analysisResponse.ai_assistance.code}</code></p>}
-      </section>
+      {analysisResponse.analysis_id===inMemoryResponse?.analysis_id && <>
+        {project.length>0 && <Link className="studio-toggle" to="/app/new-analysis">Back to project · {project.length} files</Link>}
+        {requirements.trim() && <section className="studio-brief">
+          <p className="eyebrow">ORIGINAL SOURCE · THIS TAB ONLY</p><h2>Requirement review</h2>
+          <p>Exact text includes comments and strings. Suggested lines are keyword matches only. Behavior has not been tested.</p>
+          {traceRequirements(requirements,original).map(({label,status,matches},i)=>
+            <article key={i}><strong>{status}</strong><span>{label}</span><small>{matches.length?"Lines "+matches.join(", "):"No matching text"}</small></article>)}
+        </section>}
+      </>}
+      <RepairPanel requirements={analysisResponse.analysis_id===inMemoryResponse?.analysis_id?requirements:""} key={analysisResponse.analysis_id} result={analysisResponse} source={analysisResponse.analysis_id===inMemoryResponse?.analysis_id?original:""}/>
     </div>
   );
 }

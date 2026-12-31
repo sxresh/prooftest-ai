@@ -1,7 +1,6 @@
 import { ArrowUpRight, Menu, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Link, NavLink } from "react-router";
-import { loginUrl } from "../lib/api";
 import { Brand } from "./Brand";
 import { ThemeToggle } from "./ThemeToggle";
 
@@ -29,11 +28,11 @@ export function SiteNav() {
           {open ? <X size={21} /> : <Menu size={21} />}
         </button>
         <nav aria-label="Main navigation" className={`site-links${open ? " site-links-open" : ""}`} id="site-navigation">
-          <NavLink onClick={close} to="/how-it-works">How it works</NavLink>
+          <NavLink onClick={close} to="/#how-it-works" reloadDocument>How it works</NavLink>
           <a onClick={close} href="/#technology">Technology</a>
           <a onClick={close} href="/#transparency">Trust & transparency</a>
-          <ThemeToggle />
-          <a className="button button-small button-orange nav-cta" href={loginUrl()}>Start analyzing <ArrowUpRight size={15} /></a>
+          <Link to="/app" onClick={close}>Workspace</Link><ThemeToggle />
+          <a className="button button-small button-orange nav-cta" href="/app/new-analysis">Start analyzing <ArrowUpRight size={15} /></a>
         </nav>
       </div>
     </header>
@@ -44,8 +43,8 @@ export function SiteFooter() {
   return (
     <footer className="site-footer">
       <div className="wrap footer-inner">
-        <div><Brand /><p>Clarity for every line of Python.</p></div>
-        <div className="footer-links"><Link to="/how-it-works">How it works</Link><Link to="/login">Sign in</Link><a href="/#transparency">Security & transparency</a></div>
+        <div><Brand /><p>Static checks across seven languages.</p></div>
+        <div className="footer-links"><Link to="/#how-it-works" reloadDocument>How it works</Link><Link to="/login">Sign in</Link><a href="/#transparency">Security & transparency</a></div>
         <span className="footer-copy">© 2026 ProofTest AI · Static analysis, thoughtfully explained.</span>
       </div>
     </footer>

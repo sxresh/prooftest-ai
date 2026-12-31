@@ -1,6 +1,7 @@
+import {AccountPage} from "./pages/AccountPage";
 import { Navigate, Route, Routes } from "react-router";
 import { AppShell } from "./components/AppShell";
-import { AppPlaceholderPage, DashboardPage, SettingsPage } from "./pages/DashboardPage";
+import { DashboardPage, SettingsPage } from "./pages/DashboardPage";
 import { HowItWorksPage } from "./pages/HowItWorksPage";
 import { LandingPage } from "./pages/LandingPage";
 import { LoginPage } from "./pages/LoginPage";
@@ -25,7 +26,8 @@ export default function App() {
         <Route path="results" element={<AnalysisResultsPage />} />
         <Route path="history" element={<AnalysisHistoryPage />} />
         <Route path="history/:analysisId" element={<AnalysisDetailPage />} />
-        <Route path="findings" element={<AppPlaceholderPage title="Findings" milestone="M12" />} />
+        <Route path="findings" element={<Navigate replace to="/app/history" />} />
+        <Route path="account" element={<AccountPage />} />
         <Route path="settings" element={<SettingsPage />} />
       </Route>
       <Route path="*" element={<NotFoundPage />} />

@@ -1,7 +1,8 @@
+import { language } from "./repairs.ts";
 import { ApiRequestError } from "./api.ts";
 
-export const MAX_SOURCE_BYTES = 256 * 1024;
-export const MAX_SOURCE_LINES = 10_000;
+export const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
+export const MAX_SOURCE_LINES = 50_000;
 export const MAX_FILENAME_LENGTH = 512;
 
 export type AnalysisInputValidation = {
@@ -27,7 +28,7 @@ function hasIllFormedUnicode(value: string): boolean {
   return false;
 }
 
-function countPythonSourceLines(source: string): number {
+function countSourceLines(source: string): number {
   if (source.length === 0) return 0;
   const lineBreaks = /\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/u;
   const parts = source.split(lineBreaks);
@@ -36,8 +37,8 @@ function countPythonSourceLines(source: string): number {
 }
 
 function validateFilename(filename: string): string | null {
-  if (filename.length === 0) return "Enter a Python filename.";
-  if (hasIllFormedUnicode(filename)) return "Use a safe relative filename ending in .py.";
+  if (filename.length === 0) return "Enter a source filename.";
+  if (hasIllFormedUnicode(filename)) return "Use a relative filename ending in .py, .java, .cpp, .c, .js, .ts or .go.";
   if (Array.from(filename).length > MAX_FILENAME_LENGTH) {
     return `Use a filename with ${MAX_FILENAME_LENGTH} characters or fewer.`;
   }
@@ -56,26 +57,26 @@ function validateFilename(filename: string): string | null {
     normalized.startsWith("/") ||
     hasWindowsDrive ||
     hasUnsafeSegment ||
-    !segments.at(-1)?.endsWith(".py")
+    !language(segments.at(-1) ?? "")
   ) {
-    return "Use a safe relative filename ending in .py.";
+    return "Use a relative filename ending in .py, .java, .cpp, .c, .js, .ts or .go.";
   }
   return null;
 }
 
 export function validateAnalysisInput(filename: string, source: string): AnalysisInputValidation {
   const sourceBytes = new TextEncoder().encode(source).byteLength;
-  const sourceLines = countPythonSourceLines(source);
+  const sourceLines = countSourceLines(source);
   let sourceError: string | null = null;
 
   if (source.trim().length === 0) {
-    sourceError = "Add Python source before starting an analysis.";
+    sourceError = "Add source before starting an analysis.";
   } else if (hasIllFormedUnicode(source)) {
     sourceError = "Source contains invalid Unicode text. Replace the unsupported character and try again.";
   } else if (sourceBytes > MAX_SOURCE_BYTES) {
-    sourceError = "Source exceeds the 256 KiB limit. Remove some code and try again.";
+    sourceError = "Source exceeds the 2 MiB limit. Remove some code and try again.";
   } else if (sourceLines > MAX_SOURCE_LINES) {
-    sourceError = "Source exceeds the 10,000-line limit. Remove some lines and try again.";
+    sourceError = "Source exceeds the 50,000-line limit. Remove some lines and try again.";
   }
 
   return {

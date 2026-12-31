@@ -30,9 +30,11 @@ export function AppShell() {
   const [signingOut, setSigningOut] = useState(false);
   const sidebarRef = useRef<HTMLElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
-  const { setAnalysisResponse } = useAnalysisResult();
+  const { setAnalysisResponse, setProject } = useAnalysisResult();
   const navigate = useNavigate();
   const location = useLocation();
+  useEffect(()=>{if(!["/app/results","/app/new-analysis"].includes(location.pathname)) {setProject([]);setAnalysisResponse(null)}},[location.pathname,setAnalysisResponse,setProject]);
+  useEffect(() => () => {setProject([]);setAnalysisResponse(null)}, [setAnalysisResponse,setProject]);
   const currentPage = location.pathname.split("/").filter(Boolean).at(-1) ?? "app";
   const pageTitle = location.pathname.startsWith("/app/history/")
     ? "Analysis detail"
@@ -48,10 +50,11 @@ export function AppShell() {
 
   useEffect(() => {
     if (session.status === "unauthenticated") {
-      setAnalysisResponse(null);
+      setProject([]);
+    setAnalysisResponse(null);
       navigate("/login", { replace: true, state: { reason: "session" } });
     }
-  }, [navigate, session, setAnalysisResponse]);
+  }, [navigate, session, setAnalysisResponse,setProject]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -81,8 +84,11 @@ export function AppShell() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [menuOpen]);
 
+  useEffect(()=>setMenuOpen(false),[location.pathname]);
+
   async function handleLogout() {
     if (session.status !== "authenticated") return;
+    setProject([]);
     setAnalysisResponse(null);
     setSigningOut(true);
     try {
@@ -107,18 +113,18 @@ export function AppShell() {
       <aside aria-label="Workspace sidebar" className={`app-sidebar${menuOpen ? " sidebar-open" : ""}`} id="app-sidebar" ref={sidebarRef}>
         <div className="sidebar-top"><Brand compact /><button aria-label="Close navigation" className="sidebar-close" onClick={() => { setMenuOpen(false); menuButtonRef.current?.focus(); }}><X size={19} /></button></div>
         <div className="workspace-switch"><span className="workspace-avatar" aria-hidden="true">P</span><span><strong>Personal workspace</strong></span></div>
-        <p className="sidebar-label">WORKSPACE</p>
+        <Link className="sidebar-label" onClick={()=>setMenuOpen(false)} to="/app">WORKSPACE</Link>
         <WorkspaceNavigation onNavigate={() => setMenuOpen(false)} />
         <div className="sidebar-spacer" />
-        <div className="sidebar-bottom"><Link className="app-nav-link" to="/app/settings"><Settings2 size={17} /><span>Settings</span></Link><a className="app-nav-link" href="mailto:support@prooftest.ai"><CircleHelp size={17} /><span>Help & support</span><ArrowLeft className="help-arrow" size={14} /></a>
-          <div className="sidebar-account"><span className="account-avatar" aria-hidden="true">PT</span><span><strong>Account</strong><small>Signed in</small></span><button aria-label={signingOut ? "Signing out" : "Sign out"} className="icon-button" disabled={signingOut} onClick={() => void handleLogout()}><LogOut size={17} /></button></div>
+        <div className="sidebar-bottom"><Link className="app-nav-link" onClick={()=>setMenuOpen(false)} to="/app/settings"><Settings2 size={17} /><span>Settings</span></Link><a className="app-nav-link" href="mailto:support@prooftest.ai"><CircleHelp size={17} /><span>Help & support</span><ArrowLeft className="help-arrow" size={14} /></a>
+          <div className="sidebar-account"><span className="account-avatar" aria-hidden="true">PT</span><Link to="/app/account" onClick={()=>setMenuOpen(false)}><strong>My account</strong><small>Signed in</small></Link><button aria-label={signingOut ? "Signing out" : "Sign out"} className="icon-button" disabled={signingOut} onClick={() => void handleLogout()}><LogOut size={17} /></button></div>
         </div>
       </aside>
       {menuOpen && <button className="sidebar-backdrop" aria-label="Close navigation" onClick={() => setMenuOpen(false)} />}
       <div className="app-main">
-        <header className="app-topbar"><button aria-controls="app-sidebar" aria-expanded={menuOpen} aria-label={menuOpen ? "Close navigation" : "Open navigation"} className="sidebar-open-button" onClick={() => setMenuOpen(true)} ref={menuButtonRef}><Menu size={20} /></button><div className="breadcrumbs"><span>Workspace</span><span className="crumb-slash">/</span><strong>{pageTitle}</strong></div><div className="topbar-right"><ThemeToggle /><button aria-label={signingOut ? "Signing out" : "Sign out"} className="topbar-logout" disabled={signingOut} onClick={() => void handleLogout()}><LogOut size={16} /><span>Sign out</span></button></div></header>
+        <header className="app-topbar"><button aria-controls="app-sidebar" aria-expanded={menuOpen} aria-label={menuOpen ? "Close navigation" : "Open navigation"} className="sidebar-open-button" onClick={() => setMenuOpen(true)} ref={menuButtonRef}><Menu size={20} /></button><div className="breadcrumbs"><Link to="/app" onClick={()=>setMenuOpen(false)}>Workspace</Link><span className="crumb-slash">/</span><strong>{pageTitle}</strong></div><div className="topbar-right"><ThemeToggle /><button aria-label={signingOut ? "Signing out" : "Sign out"} className="topbar-logout" disabled={signingOut} onClick={() => void handleLogout()}><LogOut size={16} /><span>Sign out</span></button></div></header>
         <main className="app-content"><Outlet context={{ session }} /></main>
-        <footer className="app-footer"><span>ProofTest AI</span><span>Static analysis only · Raw source is not retained with completed results.</span></footer>
+        <footer className="app-footer"><span>ProofTest AI</span><span>Static analysis by default · Raw source is not retained with completed results.</span></footer>
       </div>
     </div>
   );

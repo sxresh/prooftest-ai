@@ -1,3 +1,4 @@
+import {defaultFile,languages,language} from "../lib/repairs";
 import { useEffect, useState } from "react";
 import { ArrowRight, ArrowUpRight, Braces, FileCode2, LockKeyhole, ShieldCheck } from "lucide-react";
 import { Link, useNavigate } from "react-router";
@@ -36,14 +37,19 @@ export function DashboardPage() {
       <header className="dashboard-heading">
         <div>
           <p className="eyebrow">PERSONAL WORKSPACE <span className="heading-separator">/</span> OVERVIEW</p>
-          <h1>Python analysis</h1>
-          <p>Inspect a file with Python AST and Ruff. Source code is never executed.</p>
+          <h1>Code analysis</h1>
+          <p>Inspect a file, review a ZIP or pick up a recent report.</p>
         </div>
         <Link className="button button-orange dashboard-action" to="/app/new-analysis">
           <FileCode2 aria-hidden="true" size={16} /> New analysis <ArrowUpRight aria-hidden="true" size={15} />
         </Link>
       </header>
 
+      {recent.status==="ready" && <div className="studio-stats">
+        <article><span>Recent analyses · last five</span><strong>{recent.items.length}</strong></article>
+        <article><span>Findings in these reports</span><strong>{recent.items.reduce((sum,item)=>sum+item.finding_count,0)}</strong></article>
+        <article><span>Languages in these reports</span><strong>{new Set(recent.items.map(item=>language(item.filename)).filter(Boolean)).size}</strong></article>
+      </div>}
       <section aria-labelledby="recent-analyses-title" className="dashboard-recent">
         <div className="dashboard-section-heading">
           <div><p className="eyebrow">YOUR WORKSPACE</p><h2 id="recent-analyses-title">Recent analyses</h2></div>
@@ -62,7 +68,7 @@ export function DashboardPage() {
         {recent.status === "ready" && recent.items.length === 0 && (
           <div className="dashboard-state dashboard-empty-state">
             <span className="dashboard-empty-icon"><Braces aria-hidden="true" size={20} /></span>
-            <div><h3>No analyses yet</h3><p>Start with a Python file. Your completed reports will appear here.</p></div>
+            <div><h3>No analyses yet</h3><p>Start with a source file. Your completed reports will appear here.</p></div>
             <Link className="text-link" to="/app/new-analysis">Analyze a file <ArrowRight aria-hidden="true" size={15} /></Link>
           </div>
         )}
@@ -82,7 +88,7 @@ export function DashboardPage() {
 
       <aside className="dashboard-privacy-note">
         <ShieldCheck aria-hidden="true" size={17} />
-        <p><strong>Static analysis, private by design.</strong> AST and Ruff inspect code without running it. Raw source is not retained with completed results.</p>
+        <p><strong>Static analysis, private by design.</strong> Files are inspected without running code. Raw source is not retained with completed results.</p>
         <LockKeyhole aria-hidden="true" className="dashboard-privacy-lock" size={16} />
       </aside>
     </div>
@@ -100,9 +106,14 @@ export function SettingsPage() {
       <div><h2 id="appearance-section-title">Appearance</h2><p>Your selection is saved on this device. System follows your operating system preference.</p></div>
       <ThemeControl />
     </section>
+    <section className="settings-section">
+      <div><h2>New analysis</h2><p>Default language for new files on this device. Uploads use their own extension.</p></div>
+      <label>Language <select className="pt-select" defaultValue={defaultFile().split(".").pop()} onChange={e=>localStorage.setItem("pt.defaultExtension",e.target.value)}>{Object.entries(languages).slice(0,7).map(([ext,name])=><option key={ext} value={ext}>{name}</option>)}</select></label>
+    </section>
+    <Link className="settings-back-link" to="/app/account">My account</Link>
     <section aria-labelledby="account-section-title" className="settings-section settings-account-section">
       <div><h2 id="account-section-title">Account and security</h2><p>Sign-in uses Google OIDC. Session security and analysis ownership are enforced by the backend.</p></div>
-      <div className="settings-info"><span><ShieldCheck aria-hidden="true" size={16} /> Server-managed session</span><span><Braces aria-hidden="true" size={16} /> Static analysis only</span></div>
+      <div className="settings-info"><span><ShieldCheck aria-hidden="true" size={16} /> Server-managed session</span><span><Braces aria-hidden="true" size={16} /> Static analysis by default</span></div>
     </section>
     <Link className="settings-back-link" to="/app"><ArrowRight aria-hidden="true" size={15} /> Back to overview</Link>
   </div>;

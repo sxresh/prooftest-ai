@@ -503,3 +503,62 @@ export async function deleteAnalysis(
 export function loginUrl(): string {
   return `${apiBase}/auth/login`;
 }
+
+export async function deviceProfile(): Promise<{key:string, google:{name?:string,email?:string}}> {
+  const body = await request<{key:string,google:{name?:string,email?:string}}>("/auth/profile-key", {cache:"no-store"});
+  if (typeof body?.key !== "string" || !/^[0-9a-f]{64}$/.test(body.key)) {
+    throw new Error("Account unavailable");
+  }
+  return body;
+}
+
+export type GeminiReview = {
+  explanation: string;
+  example: string;
+  corrected_code: string;
+  check: null | {remaining:number; truncated:boolean; incomplete:boolean; issues:{line:number;title:string}[]};
+};
+
+export function requestGemini(analysis_id:string, source:string, csrf:string, requirements?:string, repair=false) {
+  return request<GeminiReview>("/api/v1/analyses/gemini", {
+    method:"POST",
+    headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},
+    body:JSON.stringify({analysis_id,source,consent:true,...(repair?{repair:true}:{}),...(requirements?{requirements,share_requirements:true}:{})}),
+    cache:"no-store",
+  });
+}
+
+export type PythonOutcome = {
+  status:"compile_error"|"blocked"|"passed"|"mismatch"|"timeout"|"resource_limit"|"runtime_error"|"output_limit"|"invalid_output";
+  stdout?:string;
+};
+type QueueTicket = {ticket:string; position:number; state:"waiting"|"ready"};
+type TestReport = {results:PythonOutcome[];draft_sha256:string};
+export async function runPythonTests(
+  analysis_id:string, csrf:string, draft:string, cases:{stdin:string;expected:string}[],
+  automated=false, active=()=>true, notify:(message:string)=>void=()=>{},
+): Promise<TestReport> {
+  const post = <T>(path:string, body:unknown) => request<T>("/api/v1/analyses/"+path,{
+    method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},
+    body:JSON.stringify(body),cache:"no-store",
+  });
+  const payload = {analysis_id,draft,cases,consent:true,...(automated?{automated:true}:{})};
+  const response = await post<TestReport|QueueTicket>("code-tests",{...payload,enqueue:true});
+  if ("results" in response) return response;
+  const ticket = response.ticket;
+  let current = response;
+  try {
+    while (current.state === "waiting" && active()) {
+      notify("Queue position "+current.position+" - Waiting for sandbox");
+      await new Promise(resolve=>setTimeout(resolve,1500));
+      if (active()) current = await post<QueueTicket>("sandbox-queue",{ticket,action:"poll"});
+    }
+    if (!active() || current.state !== "ready") {
+      await post("sandbox-queue",{ticket,action:"cancel"}).catch(()=>{});
+      throw new ApiRequestError("Queue request cancelled.",409,"cancelled");
+    }
+  } finally {
+    notify("");
+  }
+  return post<TestReport>("code-tests",{...payload,ticket});
+}

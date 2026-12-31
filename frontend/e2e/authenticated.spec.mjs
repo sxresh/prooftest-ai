@@ -133,7 +133,7 @@ test("authenticated dashboard, workspace, and empty history load", async ({ page
   );
   await page.goto("/app");
   await csrfResponse;
-  await expect(page.getByRole("heading", { name: "Python analysis" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Code analysis" })).toBeVisible();
   await expect(page.getByRole("link", { name: /new analysis/i }).first()).toBeVisible();
 
   await page.getByRole("link", { name: /view history/i }).click();
@@ -146,6 +146,7 @@ test("authenticated dashboard, workspace, and empty history load", async ({ page
     .click();
   await expect(page.getByRole("heading", { name: "New analysis" })).toBeVisible();
   await expect(page.getByLabel("Python filename")).toBeVisible();
+  await page.getByRole("button", {name:"Use plain text"}).click();
   await expect(page.getByRole("textbox", { name: "Python source code" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Download report" })).toHaveCount(0);
 });
@@ -221,7 +222,7 @@ test("analysis, history detail, and all persisted report downloads work", async 
   await page.getByRole("navigation", { name: "Application navigation" }).getByRole("link", { name: "History", exact: true }).click();
   await expect(page.getByRole("row").filter({ hasText: filename })).toBeVisible();
   await page.getByRole("row").filter({ hasText: filename }).getByRole("link", { name: "View details", exact: true }).click();
-  await expect(page.getByRole("heading", { name: filename })).toBeVisible();
+  await expect(page.getByRole("heading", { name: filename })).toBeVisible(); await checkUpload(page);
 });
 
 test("CSRF and ownership boundaries reject unsafe or foreign requests", async ({ page, context }) => {
@@ -290,7 +291,7 @@ test("logout revokes the session and the old session cannot be reused", async ({
   const bundle = await provisionedSession();
   await setSessionCookie(context, bundle.owner);
   await page.goto("/app");
-  await expect(page.getByRole("heading", { name: "Python analysis" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Code analysis" })).toBeVisible();
   await page.getByRole("button", { name: "Sign out" }).first().click();
   await expect(page).toHaveURL(/\/login\?logged_out=1$/);
   await expect(page.getByRole("status")).toContainText("signed out securely");
@@ -300,3 +301,81 @@ test("logout revokes the session and the old session cannot be reused", async ({
   await expect(page).toHaveURL(/\/login$/);
   await expect(page.getByRole("heading", { name: "Sign in to ProofTest AI" })).toBeVisible();
 });
+
+async function checkUpload(page) {
+  await page.goto("/app/new-analysis");
+  async function submit(name) {
+    const response = page.waitForResponse(r=>r.request().method()==="POST" && new URL(r.url()).pathname==="/api/v1/analyses");
+    await page.getByRole("button",{name}).click();
+    const result = await response;
+    expect(result.status()).toBe(201);
+    analysisIds.push((await result.json()).analysis_id);
+  }
+  const input = "const same = a == b;";
+  await page.getByLabel("Upload code").setInputFiles({
+    name:"review.js",mimeType:"text/javascript",buffer:Buffer.from(input),
+  });
+  await submit("Analyze JavaScript");
+  await page.getByRole("button",{name:"View findings"}).click();
+  await page.locator(".pt-explain summary").click();
+  await expect(page.locator(".pt-explain p")).toContainText("Loose equality");
+  await expect(page.locator(".pt-explain pre")).toContainText("===");
+  await expect(page.getByLabel("Code draft")).toHaveValue("const same = a === b;");
+  await submit("Recheck draft");
+  await expect(page.getByText(/0 remaining findings/)).toBeVisible();
+  for (const label of ["Download review.fixed.js","Download code PDF"]) {
+    const pending = page.waitForEvent("download");
+    await page.getByRole("button",{name:label}).click();
+    const download = await pending;
+    const chunks = [];
+    for await (const chunk of await download.createReadStream()) chunks.push(chunk);
+    const body = Buffer.concat(chunks);
+    if (label.endsWith("PDF")) expect(body.subarray(0,5).toString()).toBe("%PDF-");
+    else expect(body.toString()).toBe("const same = a === b;");
+  }
+
+  const saved = page.waitForEvent("download");
+  await page.getByRole("button",{name:"Download JSON report"}).click();
+  expect((await saved).suggestedFilename()).toMatch(/\.json$/);
+  await page.goto("/app/new-analysis");
+  const upload = page.getByLabel("Upload code");
+  const limit = 2 * 1024 * 1024;
+  await upload.setInputFiles({name:"large.js",mimeType:"text/javascript",buffer:Buffer.alloc(limit+1,65)});
+  await expect(page.getByText("File exceeds 2 MiB.")).toBeVisible();
+  const large = Buffer.from("//"+"a".repeat(limit-2));
+  await upload.setInputFiles({name:"large.js",mimeType:"text/javascript",buffer:large});
+  await submit("Analyze JavaScript");
+  await expect(page.getByRole("heading",{name:"large.js"})).toBeVisible();
+  await page.goto("/login");
+  for (const width of [375,1280]) {
+    await page.setViewportSize({width,height:800});
+    await expect(page.getByRole("link",{name:/Continue with Google/})).toBeVisible();
+    await expect(page.getByText("What Google shares")).toBeVisible();
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+  }
+  await page.goto("/how-it-works");
+  await page.getByRole("button",{name:/Next step/}).click();
+  await expect(page.locator(".pt-sample")).toContainText("JS-EQUALITY");
+  await page.getByRole("link",{name:"Workspace",exact:true}).click();
+  await page.getByRole("link",{name:"Settings",exact:true}).click();
+  await page.getByLabel("Language").selectOption("java");
+  await page.getByRole("link",{name:"My account",exact:true}).click();
+  await expect(page.getByRole("heading",{name:"My account"})).toBeVisible();
+  await expect(page.getByText(/Latest report/)).toBeVisible();
+  const fullName = page.getByLabel("Full name");
+  const contact = page.getByLabel("Contact email");
+  await fullName.fill("Sample User");
+  await contact.fill("sample@example.test");
+  await page.getByRole("button",{name:"Save details"}).click();
+  await expect(page.getByText("Details saved on this device.")).toBeVisible();
+  await page.reload();
+  await expect(fullName).toHaveValue("Sample User");
+  await expect(contact).toHaveValue("sample@example.test");
+  await page.getByRole("button",{name:"Clear details"}).click();
+  await page.reload();
+  await expect(fullName).toBeEnabled();
+  await expect(fullName).toHaveValue("");
+  await expect(contact).toHaveValue("");
+  await page.getByRole("navigation",{name:"Application navigation"}).getByRole("link",{name:"New analysis"}).click();
+  await expect(page.getByLabel("Java filename")).toHaveValue("Main.java");
+}

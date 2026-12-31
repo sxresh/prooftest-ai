@@ -11,8 +11,8 @@ import {
 const validSource = "def add(a, b):\n    return a + b\n";
 
 test("rejects empty and whitespace-only source", () => {
-  assert.match(validateAnalysisInput("main.py", "").sourceError, /Add Python source/u);
-  assert.match(validateAnalysisInput("main.py", " \n\t").sourceError, /Add Python source/u);
+  assert.match(validateAnalysisInput("main.py", "").sourceError, /Add source/u);
+  assert.match(validateAnalysisInput("main.py", " \n\t").sourceError, /Add source/u);
 });
 
 test("accepts safe relative Python filenames and normalizes backend-compatible slashes only for validation", () => {
@@ -51,7 +51,7 @@ test("enforces the UTF-8 source byte limit", () => {
 
   assert.equal(validateAnalysisInput("main.py", atLimit).sourceBytes, MAX_SOURCE_BYTES);
   assert.equal(validateAnalysisInput("main.py", atLimit).sourceError, null);
-  assert.match(validateAnalysisInput("main.py", overLimit).sourceError, /256 KiB/u);
+  assert.match(validateAnalysisInput("main.py", overLimit).sourceError, /2 MiB/u);
 });
 
 test("enforces the Python splitlines limit", () => {
@@ -61,7 +61,7 @@ test("enforces the Python splitlines limit", () => {
   assert.equal(validateAnalysisInput("main.py", atLimit).sourceLines, MAX_SOURCE_LINES);
   assert.equal(validateAnalysisInput("main.py", atLimit).sourceError, null);
   assert.equal(validateAnalysisInput("main.py", overLimit).sourceLines, MAX_SOURCE_LINES + 1);
-  assert.match(validateAnalysisInput("main.py", overLimit).sourceError, /10,000-line/u);
+  assert.match(validateAnalysisInput("main.py", overLimit).sourceError, /50,000-line/u);
 });
 
 test("counts Python line separators and code points", () => {
