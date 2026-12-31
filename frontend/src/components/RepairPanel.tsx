@@ -102,7 +102,7 @@ export function RepairPanel({result,source,requirements=""}:{result:AnalysisResp
    {import.meta.env.MODE === "static-preview" ? (
      <p role="note">This preview supports static checks and downloads. Cloud repair and sandbox execution are disabled.</p>
    ) : <>
-   {/\.(py|java|c|cpp|cc|cxx|js|mjs|ts|go)$/i.test(name) && context.session.status==="authenticated" && <PythonVerification onPdf={(code,score)=>void perform("PDF",()=>pdf(code,"Best tested version · "+score+" supplied cases passed","best-tested."+name.split(".").pop()))} key={result.analysis_id} extension={name.split(".").pop()?.toLowerCase()} label={language(name)} analysisId={result.analysis_id} csrf={context.session.csrfToken} draft={draft} examples={generateCases(requirements,source).filter(c=>c.kind==="Example")}/>}
+   {/\.(py|java|c|cpp|cc|cxx|js|mjs|ts|go)$/i.test(name) && context.session.status==="authenticated" && <PythonVerification requirements={requirements} onPdf={(code,score)=>void perform("PDF",()=>pdf(code,"Best tested version · "+score+" supplied cases passed","best-tested."+name.split(".").pop()))} key={result.analysis_id} extension={name.split(".").pop()?.toLowerCase()} label={language(name)} analysisId={result.analysis_id} csrf={context.session.csrfToken} draft={draft} examples={generateCases(requirements,source).filter(c=>c.kind==="Example")}/>}
    <div className="pt-ai"><h3>Gemini · Cloud review</h3>
     <p>Optional · One request per analysis · 6 KiB maximum. Google may use free-tier inputs and outputs to improve its products. Only use non-sensitive samples. Remove secrets and personal data first.</p>
     {new TextEncoder().encode(source).length>6144 ? <p>This file exceeds the cloud limit. Static checks remain available.</p> :

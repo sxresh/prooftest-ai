@@ -88,6 +88,7 @@ export async function repairPython(
   api = { createAnalysis, requestGemini, runPythonTests },
   extension = "py",
   queueStatus?: (message:string)=>void,
+  approvedRequirements = "",
 ) {
   const cases = input.map((row) => ({ ...row }));
   let best = initial;
@@ -102,6 +103,7 @@ export async function repairPython(
     round++
   ) {
     const evidence = JSON.stringify({
+      requirements: approvedRequirements.trim() || undefined,
       attempt: round,
       previousDecision: rounds.at(-1)?.decision,
       tests: cases.map((c, i) => ({ ...c, status: best.results[i].status })),

@@ -7,7 +7,7 @@ const outcomes = (s) =>
     status: c === "1" ? "passed" : "mismatch",
     stdout: "private-output",
   }));
-async function scenario(first, rounds, extension="py") {
+async function scenario(first, rounds, extension="py", brief) {
   let calls = 0,
     batches = 0,
     last;
@@ -28,6 +28,7 @@ async function scenario(first, rounds, extension="py") {
     },
     async requestGemini(id, source, csrf, evidence, repair) {
       calls++;
+      assert.equal(JSON.parse(evidence).requirements, brief);
       assert.equal(id, "an_" + calls);
       assert.equal(repair, true);
       assert.ok(!evidence.includes("private-output"));
@@ -55,10 +56,14 @@ async function scenario(first, rounds, extension="py") {
     "test",
     (s) => (last = s),
     () => true,
-    api, extension,
+    api, extension, undefined, brief,
   );
   return { calls, batches, ...last };
 }
+test("approved intent accompanies fixed cases on every repair", async () => {
+  const r = await scenario("00", ["10", "11"], "py", "Only discount above 100");
+  assert.equal(r.calls, 2);
+});
 test("passing baseline never invokes Gemini", async () => {
   const r = await scenario("111", []);
   assert.equal(r.calls, 0);

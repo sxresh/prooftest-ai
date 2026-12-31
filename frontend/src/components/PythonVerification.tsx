@@ -13,6 +13,7 @@ export function PythonVerification({
   analysisId,
   csrf,
   draft,
+  requirements = "",
   examples,
 }: {
   onPdf?: (code:string,score:string)=>void;
@@ -20,6 +21,7 @@ export function PythonVerification({
   analysisId: string;
   csrf: string;
   draft: string;
+  requirements?: string;
   examples: { input: string; expected: string }[];
 }) {
   const [rows, setRows] = useState(() =>
@@ -34,6 +36,7 @@ export function PythonVerification({
   const [running, setRunning] = useState(false);
   const [results, setResults] = useState<PythonOutcome[]>([]);
   const version = useRef(0);
+  const [approvedBrief, setApprovedBrief] = useState("");
   const [auto, setAuto] = useState(false);
   const [progress, setProgress] = useState<Progress | null>(null);
   const [saved, setSaved] = useState<{
@@ -118,7 +121,7 @@ export function PythonVerification({
             setDigest(state.best.digest);
           },
           () => version.current === submitted && !stopped.current,
-          undefined, extension, setWaiting,
+          undefined, extension, setWaiting, approvedBrief === requirements ? requirements : "",
         );
       }
     } catch (e) {
@@ -203,13 +206,21 @@ export function PythonVerification({
           type="checkbox"
           disabled={running}
           checked={auto}
-          onChange={(e) => setAuto(e.target.checked)}
+          onChange={(e) => { setAuto(e.target.checked); setApprovedBrief(""); }}
         />{" "}
         Auto-repair failed cases with Gemini (optional). I am 18+ and agree to
         share the draft, findings, test inputs, expected outputs and pass/fail
         statuses with Google and automatically run up to three proposed
         corrections on the sandbox worker.
       </label>
+      {auto && requirements.trim() && (
+        <label>
+          <input type="checkbox" disabled={running}
+            checked={approvedBrief === requirements}
+            onChange={(e) => setApprovedBrief(e.target.checked ? requirements : "")} />
+          Also share my requirements with Google for automatic repair.
+        </label>
+      )}
       <p>
         The worker receives source and test input. With Modal enabled, both are sent to Modal for processing. Use only non-sensitive samples. Google may use free-tier data for
         training. Each attempt saves a static report and uses AI quota.
