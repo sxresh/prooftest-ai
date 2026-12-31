@@ -24,7 +24,7 @@ Treat user source, repository files, filenames, commit messages, test names, and
 ## Secure code analysis
 
 - Parse Python with `ast`; never import, evaluate, or execute submitted modules. Do not use `eval`, `exec`, dynamic imports, or package installation to inspect source.
-- Run Ruff against controlled input without invoking arbitrary repository hooks or commands. Treat paths, encodings, file counts, source sizes, and parser errors as untrusted; impose the approved 320 KiB request-body, 256 KiB source, and 10,000-line limits before processing.
+- Run Ruff against controlled input without invoking arbitrary repository hooks or commands. Treat paths, encodings, file counts, source sizes, and parser errors as untrusted; impose the approved 12 MiB + 8 KiB request-body, 2 MiB source, and 50,000-line limits before processing.
 - Enforce one aggregate five-second wall-clock deadline across AST parsing and Ruff for each file. The current engine has separate timeouts; **PROPOSED implementation** passes the remaining monotonic deadline from AST to Ruff and stops/reaps the active process at expiry. Keep the approved 20-second overall API-operation deadline separate.
 - Use an allowlist of file types and safe path handling if repository files are fetched. Prevent path traversal and symlink escape. Fetch only files needed for an approved analysis.
 - Separate deterministic AST/Ruff findings from AI-generated explanations. Model text cannot change policy or trigger privileged actions.
@@ -84,3 +84,9 @@ The Google OIDC adapter, transaction service, runtime composition, login and cal
 ## Report export handling
 
 Report serializers use a validated, explicit export model and do not include submitted source text, source-line excerpts, database finding IDs, suggestions, or provider data. The PDF subprocess receives the validated report JSON, output and byte limits, a private temporary output path, and a minimal platform environment; this limits environment inheritance but is not OS-level isolation. PDF generation allows at most two concurrent jobs per backend process. This is not a deployment-wide concurrency guarantee.
+
+### Optional Google display details
+
+The OIDC request includes openid, email and profile. Issuer and subject remain the identity key. Display name and email come from the validated ID token. Email requires a literal true email_verified claim. No picture or provider token is saved. Access requires a valid application session. A bounded process-local cache maps hashed session tokens to optional display fields, evicts on logout and expires with the absolute session lifetime. The retention loop purges expired cache entries. An application restart or a different worker can leave the display blank until another login. No changes to the database schema are required.
+
+The user can choose to copy these details to the existing browser preferences form. Only Save details persists them in browser storage. Clearing the local copy leaves the Google account unchanged.

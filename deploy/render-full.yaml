@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: prooftest-ai-full
+    runtime: docker
+    region: singapore
+    plan: free
+    dockerfilePath: ./Dockerfile.full
+    dockerContext: .
+    autoDeployTrigger: "off"
+    healthCheckPath: /ready
+    envVars:
+      - key: PROOFTEST_ENVIRONMENT
+        value: production
+      - key: PROOFTEST_PUBLIC_HOST
+        value: prooftest.in
+      - key: GOOGLE_OIDC_CLIENT_ID
+        sync: false
+      - key: GOOGLE_OIDC_CLIENT_SECRET
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: PROOFTEST_RENDER_PKCE
+        generateValue: true
+      - key: PROOFTEST_RENDER_CSRF
+        generateValue: true
+      - key: PROOFTEST_GEMINI_ENABLED
+        value: "true"
+      - key: PROOFTEST_ISOLATED_WORKER
+        value: "1"
+      - key: PROOFTEST_MODAL_BATCH
+        value: "1"
+      - key: PROOFTEST_WORKER_HOST
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false

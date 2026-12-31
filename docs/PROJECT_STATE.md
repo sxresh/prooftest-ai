@@ -10,9 +10,9 @@ The local MVP supports authenticated single-file static Python analysis, owner-s
 
 Successful analysis and report requests extend the 30-minute idle window up to the 12-hour absolute limit. The app runs bounded retention cleanup while running. Backup deletion timing remains unresolved.
 
-The user reported no Google sign-in issues during a temporary in-memory setup. A provider callback with persistent PostgreSQL storage remains unconfirmed. The test database on port 5433 passed schema preflight. The normal application database connection on port 5432 timed out.
+The user reported no Google sign-in issues during a temporary in-memory setup. A provider callback with persistent PostgreSQL storage remains unconfirmed. The test database on port 5433 passed schema preflight. The existing local `prooftest_db` on port 5432 is hosted by PostgreSQL 16 in WSL Ubuntu-24.04. Keep that distribution running while using the app. Revision `20261221_0003` and both session indexes were verified.
 
-**This project is not production-ready.**
+Deployment remains pending. Local Terraform and workflow changes are separate from the tested application changes. Migration-role permissions and independent environment approvals still need review before provisioning.
 
 ## Historical checkpoint (2026-11-15)
 

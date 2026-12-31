@@ -6,7 +6,7 @@
 
 - Versioned API prefix: `/api/v1`. JSON uses UTF-8 and `snake_case`.
 - Every analysis/history operation requires an authenticated user, with ownership enforced by the backend. Google OIDC login, callback, session issuance, CSRF bootstrap, and logout are implemented; protected analysis/history routes remain unimplemented. See **Approved authentication contract** below.
-- The initial source input is one text `.py` file. The request body limit is 320 KiB; source limits are 256 KiB and 10,000 lines. Result limits are 100 findings, 10 suggestions, and 256 KiB total response size, with bounded messages.
+- The initial source input is one UTF-8 source file in Python, Java, C, C++, Go, JavaScript or TypeScript. The request body limit is 12 MiB + 8 KiB; source limits are 2 MiB and 50,000 lines. Result limits are 100 findings, 10 suggestions, and 256 KiB total response size, with bounded messages.
 - Analysis is synchronous. The aggregate AST-plus-Ruff wall-clock deadline is five seconds. The full API operation has a separate twenty-second deadline. The analysis engine currently has separate AST and Ruff timeout settings; integration must enforce the aggregate requirement.
 - Static findings are deterministic and retain rule/origin provenance. AI suggestions are separate, advisory output. AI assistance is opt-in, defaults to `false`, and static analysis remains available without Gemini.
 - Never return or persist submitted source, credentials, stack traces, raw provider responses, or internal exception details. Do not execute submitted code.
@@ -27,11 +27,11 @@ Do not add project, code-execution, GitHub write-back, Gemini, or background-job
 
 ## Milestone 6 create-analysis request schema
 
-Milestone 6 uses the existing strict Pydantic `AnalysisRequest` and `AnalysisSourceRequest` models in `backend/api/schemas.py` as the starting request contract. Strict validation rejects extra fields and implicit type coercion. The approved input is one text `.py` file. The body is capped at 320 KiB before JSON parsing; the source is limited to 256 KiB UTF-8 and 10,000 lines. `filename` must be a safe relative `.py` path of 1–512 characters. The request fields are:
+Milestone 6 uses the existing strict Pydantic `AnalysisRequest` and `AnalysisSourceRequest` models in `backend/api/schemas.py` as the starting request contract. Strict validation rejects extra fields and implicit type coercion. The approved input is one UTF-8 source file in Python, Java, C, C++, Go, JavaScript or TypeScript. The body is capped at 12 MiB + 8 KiB before JSON parsing; the source is limited to 2 MiB UTF-8 and 50,000 lines. `filename` must be a safe relative path with a supported extension of 1–512 characters. The request fields are:
 
 - `source.kind`: exactly `"text"`.
-- `source.filename`: safe relative `.py` path, 1–512 characters.
-- `source.source_text`: valid Unicode text, at most 256 KiB when UTF-8 encoded and at most 10,000 lines.
+- `source.filename`: safe relative path with a supported extension, 1–512 characters.
+- `source.source_text`: valid Unicode text, at most 2 MiB when UTF-8 encoded and at most 50,000 lines.
 - `include_ai_explanation`: strict boolean, default `false`.
 
 The body cap is a request-boundary limit; Pydantic source validation alone does not limit the complete HTTP body before it is parsed. Exact error codes for malformed JSON and invalid request envelopes remain subject to the error mapping below.
@@ -130,7 +130,7 @@ Other status mappings below remain proposals where not otherwise finalized. Succ
 | Scenario | Recommended response (proposed unless marked approved) |
 | --- | --- |
 | Malformed JSON / invalid JSON syntax | `400 invalid_request`; the admitted attempt was already counted and is persisted as failed |
-| HTTP body above 320 KiB, source above 256 KiB, or more than 10,000 lines | `413 request_too_large`; if authenticated and admitted, persist one failed attempt with safe metadata |
+| HTTP body above 12 MiB + 8 KiB, source above 2 MiB, or more than 50,000 lines | `413 request_too_large`; if authenticated and admitted, persist one failed attempt with safe metadata |
 | Invalid request envelope, unsupported source kind/extension, or unsafe filename | `422 invalid_input`; admitted attempt is counted and failed metadata retained |
 | Request quota already exceeded | `429 rate_limit_exceeded` (**approved status**); no additional counted attempt row |
 | Another analysis is active for this user | `409 analysis_already_active`; count this under-quota request as an attempt and persist safe failure metadata |
@@ -211,7 +211,7 @@ All six team members approved Google OIDC Authorization Code Flow with PKCE S256
 
 | Endpoint | Approved behavior |
 | --- | --- |
-| `GET /auth/login` | Create a persisted Google OIDC authorization transaction and redirect with HTTP `302` to Google's authorization endpoint using state, nonce, PKCE S256, and `openid` scope. Set the transaction-specific `__Host-oidc_txn_<id>` browser-binding cookie only after URL construction succeeds. The cookie is Secure, HttpOnly, SameSite=Lax, Path `/`, host-only, and expires with the 10-minute transaction. Provider or database failure returns HTTP `503` with the standard safe error envelope. |
+| `GET /auth/login` | Create a persisted Google OIDC authorization transaction and redirect with HTTP `302` to Google's authorization endpoint using state, nonce, PKCE S256, and `openid email profile` scopes. Set the transaction-specific `__Host-oidc_txn_<id>` browser-binding cookie only after URL construction succeeds. The cookie is Secure, HttpOnly, SameSite=Lax, Path `/`, host-only, and expires with the 10-minute transaction. Provider or database failure returns HTTP `503` with the standard safe error envelope. |
 | `GET /auth/callback` | Require exactly one valid state and the matching transaction-specific browser-binding cookie, then atomically consume the unexpired transaction before processing the authorization response. A Google authorization denial redirects to the fixed `{first_frontend_origin}/?auth=failed` destination without reflecting provider query values. Otherwise exchange the code and verify the ID token using the consumed transaction's PKCE verifier and nonce; resolve or create the user only by verified issuer plus subject; then issue a server-side session. Success redirects to `{first_frontend_origin}/`. Clear the transaction binding cookie after processing. Invalid, missing, expired, replayed, or mismatched transactions return HTTP `400`; exchange or ID-token verification failures return HTTP `502`; database failures return HTTP `503`. Error responses use only `error.code`, `error.message`, and `error.request_id` with fixed safe messages. Caller-provided redirect parameters are ignored. |
 | `GET /auth/csrf` | Implemented. Require a valid session from the `__Host-pt_session` cookie and validate it without extending idle expiry. Return `200` with `{"csrf_token":"..."}` using the existing CSRF service. Match the `Origin` header exactly against the complete configured frontend-origin allowlist; missing, malformed, or unconfigured Origins return `403`. Missing, malformed, expired, or revoked sessions return `401`. Authentication/database runtime failures return `503` with a fixed safe message. Responses include `Cache-Control: no-store, private`, `Pragma: no-cache`, and `Vary: Cookie`. |
 | `POST /auth/logout` | Implemented. Require an exact configured `Origin`, a valid `__Host-pt_session` cookie, and the session-bound CSRF token in `X-CSRF-Token`. Validate the session without extending idle expiry, verify the proof with the existing CSRF service, then revoke the session. Return `204` with no body and clear the session cookie using Secure, HttpOnly, SameSite=Lax, Path `/`, and no Domain. Missing, malformed, expired, or revoked sessions return `401` (`unauthenticated`) and clear the stale session cookie. Missing or invalid CSRF proof returns `403` (`csrf_invalid`) without clearing the cookie. Missing, malformed, or unconfigured Origin returns `403` (`origin_not_allowed`) without clearing the cookie. Database failures return `503` (`authentication_unavailable`). Errors use the standard safe envelope. If another request revokes the session after CSRF validation, logout still succeeds with `204` and clears the cookie. Credentialed CORS allows only configured frontend origins, GET/POST, and the `X-CSRF-Token` request header. |
@@ -227,3 +227,17 @@ These choices do not approve GitHub authorization behavior. GitHub input remains
 Use `/api/v1` for this API. The compatibility/deprecation window remains unresolved.
 
 The five-second AST-plus-Ruff aggregate wall-clock limit is a requirement for the whole static-analysis stage, not five seconds per component. The 20-second full API-operation deadline is separate and must not relax the static-analysis limit. Implementation must share a monotonic deadline across AST and Ruff and safely stop/reap work at expiry; this is not implemented by this document.
+
+### Browser profile preferences
+
+Authenticated GET `/auth/profile-key` returns a stable per-account storage namespace in `key` and optional display claims in `google`. A missing profile returns an empty object. Only email verified by Google is displayed. It does not renew the idle timeout. The response is private and non-cacheable. This identifier grants no access. Manual profile fields are stored only in browser local storage. They remain readable on the device until cleared. They are unverified and never used for authentication.
+
+### Optional hosted review
+
+POST /api/v1/analyses/gemini requires the session cookie, allowed Origin, CSRF header and JSON fields analysis_id, source and consent (strict true). The ID must belong to the current user and still be available. Source is supplied again from the live editor. The server does not retain original code for comparison. This separate request does not alter the original static report.
+
+Only files up to 6144 UTF-8 bytes within a 7400-byte prompt budget are eligible. The provider receives the file contents, extension, and up to ten rule IDs and line numbers. No file path, identity or cookies are included. The response includes explanation, example, corrected_code and check. An absent change yields an empty correction and null check. Otherwise check gives remaining finding count, truncation and incomplete flags and up to ten issues. No code is run. Preview the change before applying it. Use Recheck draft for a saved analysis.
+
+Set PROOFTEST_GEMINI_ENABLED=true and GEMINI_API_KEY in the ignored project-root .env and restart the backend. Never use VITE_ for provider credentials. Use a dedicated key restricted to the Gemini API. Disable by setting the flag to false and restarting. Review provider terms before enabling. Free-tier data may be used for product improvement. Use only non-sensitive sample files. The credential filter is heuristic.
+
+One provider request per saved analysis, 20 per owner per UTC day for linked records and 100 globally per UTC day. PostgreSQL serializes reservations. Each request reserves USD 0.01 against a USD 10 monthly application budget, including uncertain failures. This is a conservative accounting allowance, not a billing guarantee. Deletion detaches usage from an owner but retains the global reservation. Set provider-side limits too. Timeout 8 seconds, maximum 800 output tokens. Incomplete output is rejected. AI output is ephemeral.
