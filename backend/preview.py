@@ -129,6 +129,14 @@ def make_preview(settings, directory):
     def icon():
         return FileResponse(directory / "favicon.svg")
 
+    @app.get("/privacy", include_in_schema=False)
+    def privacy():
+        return FileResponse(directory / "privacy.html")
+
+    @app.get("/terms", include_in_schema=False)
+    def terms():
+        return FileResponse(directory / "terms.html")
+
     @app.get("/", include_in_schema=False)
     @app.get("/login", include_in_schema=False)
     @app.get("/how-it-works", include_in_schema=False)

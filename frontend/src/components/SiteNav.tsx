@@ -44,7 +44,7 @@ export function SiteFooter() {
     <footer className="site-footer">
       <div className="wrap footer-inner">
         <div><Brand /><p>Static checks across seven languages.</p></div>
-        <div className="footer-links"><Link to="/#how-it-works" reloadDocument>How it works</Link><Link to="/login">Sign in</Link><a href="/#transparency">Security & transparency</a></div>
+        <div className="footer-links"><Link to="/#how-it-works" reloadDocument>How it works</Link><Link to="/login">Sign in</Link><a href="/#transparency">Security & transparency</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></div>
         <span className="footer-copy">© 2026 ProofTest AI · Static analysis, thoughtfully explained.</span>
       </div>
     </footer>
