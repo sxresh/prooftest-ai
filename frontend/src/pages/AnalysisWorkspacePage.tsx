@@ -569,7 +569,7 @@ export function AnalysisWorkspacePage() {
             type="submit"
             variant="primary"
           >
-            {isSubmitting ? "Checking code…" : selected==="tests" ? "Check code before testing" : mode ? "Check code and rules" : "Check code"}
+            {isSubmitting ? "Checking code…" : selected==="tests" ? "Check code before testing" : mode ? "Check code and rules" : "Analyze " + (lang || "code")}
           </Button>
         </div>
         {isSubmitting && (

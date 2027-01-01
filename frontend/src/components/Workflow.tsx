@@ -3,7 +3,7 @@ import {FileCode2,ScanLine,BookOpen,Download} from "lucide-react";
 
 const original = "def withdraw(balance, amount):\n    return balance - amount";
 const steps = [
-  {icon:FileCode2,title:"Read the rule", body:"Reject negative amounts and withdrawals above the balance. Allow a withdrawal of the full balance.",label:"withdraw.py · Original",code:original},
+  {icon:FileCode2,title:"Understand the code", body:"Reject negative amounts and withdrawals above the balance. Allow a withdrawal of the full balance.",label:"withdraw.py · Original",code:original},
   {icon:ScanLine,title:"Inspect line 2",body:"The syntax is valid. The function subtracts any amount without checking the balance.",label:"Possible issue · Missing validation",code:"Balance       1,000\nWithdrawal    1,500\nExpected      Rejected\nPredicted     −500"},
   {icon:BookOpen,title:"Compare the change",body:"The draft checks the balance first. It still accepts negative amounts.",label:"Suggested draft · Not verified",code:'def withdraw(balance, amount):\n    if amount > balance:\n        return "Rejected"\n    return balance - amount'},
   {icon:Download,title:"Review the evidence",body:"Three sample cases match. A negative withdrawal still adds money. Zero was not checked.",label:"Illustrative results · No code ran",code:"Amount    Original     Draft\n   300    Pass         Pass\n 1,500    Fail         Pass\n 1,000    Pass         Pass\n  −100    Fail         Fail"},
@@ -24,5 +24,10 @@ export function Workflow(){
         <button onClick={()=>setActive((active+1)%steps.length)}>{active===3?"Restart example":"Next step"} →</button>
       </div>
     </div>
+    <details className="check-explainer">
+      <summary>What does static analysis check?</summary>
+      <p>Python AST parses the source and Ruff checks code quality. During static analysis your code is never imported or executed.</p>
+      <p>Check one file at a time (2 MiB, 50,000 lines maximum). Testing requires separate approval.</p>
+    </details>
   </section>;
 }
