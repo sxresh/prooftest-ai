@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import PureWindowsPath
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.languages import SUFFIXES
-from backend.persistence.models import Analysis
+
+if TYPE_CHECKING:
+    from backend.persistence.models import Analysis
 
 REPORT_SCHEMA_VERSION = "1.0"
 REPORT_GENERATOR_VERSION = "1.0.0"

@@ -19,7 +19,8 @@ from threading import BoundedSemaphore
 from backend.reports.export_schema import AnalysisReportFindingV1, AnalysisReportV1
 from backend.reports.json_export import MAX_REPORT_BYTES, ReportTooLarge
 
-PDF_GENERATION_TIMEOUT_SECONDS = 5.0
+# Include interpreter and font startup on fractional CPU hosts.
+PDF_GENERATION_TIMEOUT_SECONDS = 20.0
 PDF_WORKER_SLOTS = 2
 _PDF_WORKER_SEMAPHORE = BoundedSemaphore(PDF_WORKER_SLOTS)
 _FONT_PACKAGE = "reportlab"

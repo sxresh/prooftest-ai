@@ -1339,3 +1339,18 @@ def test_pdf_output_limit_returns_standard_error(report_client, monkeypatch) -> 
     response = client.get(_analysis_url(analysis_id, "pdf"))
 
     _assert_error(response, 413, "report_too_large")
+
+
+def test_pdf_worker_import_keeps_orm_out_of_cold_start():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import backend.reports.pdf_worker; "
+            "assert 'sqlalchemy' not in sys.modules; "
+            "from backend.reports.pdf_export import PDF_GENERATION_TIMEOUT_SECONDS as deadline; "
+            "assert 10 <= deadline <= 20",
+        ],
+        check=True,
+        timeout=30,
+    )
