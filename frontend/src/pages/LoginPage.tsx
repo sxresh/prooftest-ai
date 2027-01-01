@@ -1,36 +1,38 @@
 import { ArrowLeft, ArrowUpRight, Braces, LockKeyhole, ShieldCheck } from "lucide-react";
-import { Link, useSearchParams } from "react-router";
+import { Link, useLocation, useSearchParams } from "react-router";
 import { loginUrl } from "../lib/api";
 import { Brand } from "../components/Brand";
 import { ThemeToggle } from "../components/ThemeToggle";
 
 export function LoginPage() {
   const [params] = useSearchParams();
+  const expired = useLocation().state?.reason === "session";
   const loggedOut = params.get("logged_out") === "1";
 
   return (
     <main className="login-page public-login-page">
-      <header className="public-login-header"><Brand /><ThemeToggle /><Link to="/" className="back-link"><ArrowLeft aria-hidden="true" size={15} /> Back to ProofTest AI</Link></header>
+      <header className="public-login-header"><Brand /><ThemeToggle /><Link to="/" className="back-link"><ArrowLeft aria-hidden="true" size={15} /> Back to home</Link></header>
       <div className="public-login-content">
         <section className="public-login-intro" aria-labelledby="login-intro-title">
           <p className="eyebrow">CODE REVIEW · 7 LANGUAGES</p>
           <h1 id="login-intro-title">Find the issue.<br/><span>Understand the fix.</span></h1>
           <p>Upload a file, explore line-by-line explanations and recheck your edits before downloading the revised code.</p>
-          <ul><li><Braces aria-hidden="true" size={16} /> Python, Java, C, C++, JavaScript, TypeScript and Go</li><li><LockKeyhole aria-hidden="true" size={16} /> Static checks do not run code</li><li><ShieldCheck size={16}/> Optional on-device AI in supported browsers</li></ul><Link className="pt-tour" to="/#how-it-works">See a worked example →</Link>
+          <ul><li><Braces aria-hidden="true" size={16} /> Python, Java, C, C++, JavaScript, TypeScript and Go</li><li><LockKeyhole aria-hidden="true" size={16} /> Static checks do not run code</li><li><ShieldCheck size={16}/> Optional on-device AI in supported browsers</li></ul><Link className="pt-tour" to="/#how-it-works">Continue as guest →</Link>
         </section>
         <section aria-labelledby="login-title" className="public-login-card">
           <span className="pt-login-icon"><ShieldCheck size={27}/></span>
-          <h2 id="login-title">Sign in to ProofTest AI</h2>
+          <h2 id="login-title">Sign in to ProofTest</h2>
           <p>Sign in securely with your Google account.</p>
+          {expired && !loggedOut && <p role="status">Your session ended. Sign in again to continue.</p>}
           {loggedOut && <div className="public-login-notice" role="status">You’ve been signed out securely.</div>}
           <a className="button button-orange public-google-button" href={loginUrl()}><GoogleGlyph /> Continue with Google <ArrowUpRight aria-hidden="true" size={16} /></a>
-          <p className="public-login-security"><LockKeyhole aria-hidden="true" size={14} /> If you’re signed out or using Incognito, Google may ask you to sign in on accounts.google.com.</p>
+          <p className="public-login-security"><LockKeyhole aria-hidden="true" size={14} /> Google handles your password.</p>
           <details className="review-options"><summary>What Google shares</summary>
             <p>Your name and verified email can appear in My account. Google keeps your password private.</p>
           </details>
         </section>
       </div>
-      <footer className="public-login-footer"><span>ProofTest AI</span><span>Google OIDC · Secure HttpOnly sessions</span><span>Static analysis by default</span></footer>
+      <footer className="public-login-footer"><span>ProofTest</span><a href="/privacy">Privacy</a><a href="/terms">Terms</a><span>Static analysis by default</span></footer>
     </main>
   );
 }

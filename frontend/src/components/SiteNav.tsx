@@ -29,6 +29,7 @@ export function SiteNav() {
         </button>
         <nav aria-label="Main navigation" className={`site-links${open ? " site-links-open" : ""}`} id="site-navigation">
           <NavLink onClick={close} to="/#how-it-works" reloadDocument>How it works</NavLink>
+          <a onClick={close} href="/#faq">FAQ</a>
           <a onClick={close} href="/#technology">Technology</a>
           <a onClick={close} href="/#transparency">Trust & transparency</a>
           <Link to="/app" onClick={close}>Workspace</Link><ThemeToggle />
@@ -45,7 +46,7 @@ export function SiteFooter() {
       <div className="wrap footer-inner">
         <div><Brand /><p>Static checks across seven languages.</p></div>
         <div className="footer-links"><Link to="/#how-it-works" reloadDocument>How it works</Link><Link to="/login">Sign in</Link><a href="/#transparency">Security & transparency</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a></div>
-        <span className="footer-copy">© 2026 ProofTest AI · Static analysis, thoughtfully explained.</span>
+        <span className="footer-copy">© {new Date().getFullYear()} ProofTest · Static analysis, thoughtfully explained.</span>
       </div>
     </footer>
   );

@@ -5,7 +5,8 @@ import {RepairPanel} from "../components/RepairPanel";
 import {language,explain} from "../lib/repairs";
 import { AlertTriangle, ArrowLeft, Braces, Check, Clock3, Code2, FileCode2, FileText, ShieldAlert } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router";
+import { supportsTestPlan } from "../lib/checkModes";
+import { Link, useLocation } from "react-router";
 import { Button } from "../components/ui";
 import { downloadAnalysisReport, type AnalysisResponse, type ReportFormat } from "../lib/api";
 import { useAnalysisResult } from "../lib/analysisResultContext";
@@ -74,7 +75,8 @@ function formatTimestamp(value: string): string {
 }
 
 export function AnalysisResultsPage({ response, showHistoryLink = false }: { response?: AnalysisResponse; showHistoryLink?: boolean }) {
-  const [tab,select]=useState("Overview");
+  const location=useLocation();
+  const [tab,select]=useState(()=>!showHistoryLink && location.state?.reviewTests===true ? "Tests" : "Overview");
   const [test,onSummary]=useState<TestSummary|null>(null);
   const { projectTitle,analysisResponse: inMemoryResponse,original,requirements,project } = useAnalysisResult();
   const analysisResponse = response ?? inMemoryResponse;
@@ -152,12 +154,12 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
   const findingsTruncated = analysisResponse.findings_truncated;
   const active=analysisResponse.analysis_id===inMemoryResponse?.analysis_id && !!original;
   const notes=requirements.split("\n").filter(line=>!line.includes("=>")).join("\n");
-  const canRun=active && /\.(py|java|c|cpp|cc|cxx|js|mjs|ts|go)$/i.test(analysisResponse.filename);
+  const canRun=active && supportsTestPlan(analysisResponse.filename);
   const preview=import.meta.env.MODE==="static-preview";
   const tabs=["Overview","Problems",...(canRun?["Tests"]:[]),...(active?["Code",...(!preview?["Fix"]:[])]:[]),"Report"];
   const tests=active?test:null;
   const complete=!!tests?.total && !tests.running;
-  const allPassed=complete && tests?.passed===tests?.total;
+  const allPassed=complete && tests?.passed===tests?.total && tests?.count===tests?.total;
   const partial=findingsTruncated || (language(analysisResponse.filename)==="Python" && analysisResponse.ruff_status!=="completed");
   const next=counts.all?"Problems":canRun?"Tests":active?"Code":"Report";
   const title=active&&projectTitle?projectTitle:analysisResponse.filename;
@@ -176,10 +178,11 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
         </div>
       </div>
 
+      <p className="eyebrow">{tab==="Report"?"4 · Results":tab==="Fix"||tab==="Code"?"3 · Fixes":tab==="Tests"?"4 · Test results":"2 · Issues"}</p>
       <section ref={summaryRef} className="outcome-strip" aria-label="Check and test summary">
-        <div><span>Original code check</span><strong>{counts.all} {counts.all===1?"issue":"issues"} reported{partial?" · Partial check":""}</strong></div>
+        <div><span>Static analysis · Original code</span><strong>{counts.all} {counts.all===1?"issue":"issues"} reported{partial?" · Partial check":""}</strong></div>
         <div aria-live="polite"><span>{tests?.improved?"Updated code":"Test results"}</span>
-          <strong className={allPassed?"pass-text":complete?"fail-text":tests?.running?"busy-text":""}>{tests?.running?tests.activity:complete?tests!.passed+" / "+tests!.total+" passed":active?"Not run": "No test data saved"}</strong>
+          <strong className={allPassed?"pass-text":complete?"fail-text":tests?.running?"busy-text":""}>{tests?.running?tests.activity:complete?tests!.summary:active?"Not run": "No test data saved"}</strong>
           {complete && tests?.improved && <small>Before: {tests.baseline}/{tests.total} passed</small>}
         </div>
         {complete && tests && <button className="work-primary" onClick={()=>saveReportBlob(new Blob([tests.code],{type:"text/plain;charset=utf-8"}),tests.extension==="java"?"Main.java":"best-tested."+tests.extension)}>
@@ -190,9 +193,9 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
       <nav className="work-nav" aria-label="Result sections">{tabs.map(name=>
         <button key={name} type="button" aria-pressed={name===tab} onClick={()=>select(name)}>{name}{name==="Problems"?" ("+counts.all+")":name==="Tests"&&tests?" ("+tests.count+")":""}</button>)}</nav>
       {tab==="Overview" && <section className="overview-card">
-        <h2>{tests?.running?"Testing in progress":allPassed?"All selected tests passed":complete?"Some tests did not pass":counts.all?"What needs attention":partial?"The check was incomplete":"No issues found in the code check"}</h2>
+        <h2>{tests?.running?"Testing in progress":allPassed?"All selected tests passed":complete?"Review failed or incomplete tests":counts.all?"What needs attention":partial?"The check was incomplete":"No issues found in the code check"}</h2>
         <p>{complete?"These results cover only the selected inputs and expected outputs.":active?"The code check looks for common issues without executing your program.":"This report covers the original code check. Source and test results are not stored here."}</p>
-        {complete && !allPassed && <button className="issue-link" onClick={()=>select("Tests")}><span>{tests!.total-tests!.passed} tests need attention · Compare expected and actual output</span><small>View evidence →</small></button>}
+        {complete && !allPassed && <button className="issue-link" onClick={()=>select("Tests")}><span>{Math.max(tests!.total,tests!.count)-tests!.passed} tests need attention · Compare expected and actual output</span><small>View evidence →</small></button>}
         {analysisResponse.findings.slice().sort((a,b)=>["error","warning","info"].indexOf(a.severity)-["error","warning","info"].indexOf(b.severity)).slice(0,3).map(issue=>
           <button className="issue-link" key={issue.finding_id} onClick={()=>{setSeverityFilter("all");select("Problems")}}><span>{issue.title}</span><small>Line {issue.line_start} →</small></button>)}
         {canRun && !!tests?.count && !complete && !tests.running && <p className="test-hint">{tests.count} {tests.count===1?"example is":"examples are"} selected. Review the expected outputs before running tests.</p>}
@@ -225,7 +228,7 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
           <div className="report-downloads-heading">
             <div>
               <h2 id="report-downloads-title">Download report</h2>
-              <p>Original code check only. {canRun && "Download separate test evidence from Tests after a run."}</p>
+              <p>Static analysis · Original code only. {canRun && "Download separate test evidence from Tests after a run."}</p>
             </div>
             <div className="report-download-options">
               {reportOptions.map(({ format, label, icon: Icon }) => {

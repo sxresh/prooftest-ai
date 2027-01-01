@@ -1,21 +1,28 @@
 import {useState} from "react";
 import {FileCode2,ScanLine,BookOpen,Download} from "lucide-react";
 
-const steps=[
- {icon:FileCode2,title:"Open a file or ZIP",body:"Paste code or select a UTF-8 file from a ZIP. Add requirements and review one file at a time. Per file: 2 MiB, 50,000 lines maximum.",label:"INPUT   /   price.js",code:"const price = 42;\nif (price == '42') {\n  showPrice(price);\n}"},
- {icon:ScanLine,title:"Inspect the source",body:"Python AST parses the source and Ruff checks code quality. Tree-sitter checks six other languages. During static analysis your file is never imported or executed. Sandbox draft tests require separate approval.",label:"WARNING   /   LINE 2",code:"if (price == '42') {\n          ^^\nJS-EQUALITY · Loose comparison"},
- {icon:BookOpen,title:"Understand the code",body:"Open a finding to see what went wrong. Here, JavaScript converts a string before comparing it with a number. Choose the intended type before switching to strict equality.",label:"REVIEW   /   PROPOSED EDIT",code:"− if (price == '42') {\n+ if (price === 42) {"},
- {icon:Download,title:"Recheck and export",body:"Edit the draft and run the checks again. Save the source or a code PDF. Reopen findings in History and download PDF, HTML, JSON or SARIF reports.",label:"REVIEWED EXAMPLE   /   price.js",code:"const price = 42;\nif (price === 42) {\n  showPrice(price);\n}"},
+const original = "def withdraw(balance, amount):\n    return balance - amount";
+const steps = [
+  {icon:FileCode2,title:"Read the rule", body:"Reject negative amounts and withdrawals above the balance. Allow a withdrawal of the full balance.",label:"withdraw.py · Original",code:original},
+  {icon:ScanLine,title:"Inspect line 2",body:"The syntax is valid. The function subtracts any amount without checking the balance.",label:"Possible issue · Missing validation",code:"Balance       1,000\nWithdrawal    1,500\nExpected      Rejected\nPredicted     −500"},
+  {icon:BookOpen,title:"Compare the change",body:"The draft checks the balance first. It still accepts negative amounts.",label:"Suggested draft · Not verified",code:'def withdraw(balance, amount):\n    if amount > balance:\n        return "Rejected"\n    return balance - amount'},
+  {icon:Download,title:"Review the evidence",body:"Three sample cases match. A negative withdrawal still adds money. Zero was not checked.",label:"Illustrative results · No code ran",code:"Amount    Original     Draft\n   300    Pass         Pass\n 1,500    Fail         Pass\n 1,000    Pass         Pass\n  −100    Fail         Fail"},
 ];
+
 export function Workflow(){
- const [active,setActive]=useState(0);
- const current=steps[active];
- return <section className="pt-section public-wrap" id="how-it-works">
-  <p className="eyebrow">HOW IT WORKS</p><h2>From a file to a reviewed fix</h2>
-  <div className="pt-flow">
-   <div>{steps.map(({icon:Icon,title,body},i)=><button key={title} aria-pressed={i===active} onClick={()=>setActive(i)}><Icon size={20}/><span><strong>0{i+1} · {title}</strong><small>{body}</small></span></button>)}</div>
-   <div className="pt-sample" aria-live="polite"><span>Interactive example</span><div>{current.label}</div><pre>{current.code}</pre>
-   <button onClick={()=>setActive((active+1)%steps.length)}>{active===3?"Restart example":"Next step"} →</button></div>
-  </div>
- </section>
+  const [active,setActive]=useState(0);
+  const current=steps[active];
+  return <section className="pt-section public-wrap" id="how-it-works">
+    <p className="eyebrow">HOW IT WORKS · SAMPLE ONLY</p><h2>Can a withdrawal increase your balance?</h2>
+    <div className="pt-flow">
+      <div>{steps.map(({icon:Icon,title,body},i)=>
+        <button key={title} aria-pressed={i===active} onClick={()=>setActive(i)}>
+          <Icon size={20}/><span><strong>0{i+1} · {title}</strong><small>{body}</small></span>
+        </button>)}</div>
+      <div className="pt-sample" aria-live="polite">
+        <span>Interactive example</span><div>{current.label}</div><pre>{current.code}</pre>
+        <button onClick={()=>setActive((active+1)%steps.length)}>{active===3?"Restart example":"Next step"} →</button>
+      </div>
+    </div>
+  </section>;
 }

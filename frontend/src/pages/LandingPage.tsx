@@ -1,3 +1,4 @@
+import {Questions} from "../components/Questions";
 import {useEffect} from "react";
 import {Workflow} from "../components/Workflow";
 import { Braces, ArrowRight, ArrowUpRight, LockKeyhole, ShieldCheck } from "lucide-react";
@@ -22,22 +23,22 @@ export function LandingPage() {
           <div className="public-wrap studio-hero"><div className="public-hero-content">
             <p className="eyebrow">STATIC ANALYSIS · 7 LANGUAGES</p>
             <h1>Does your code do <span>what you intended?</span></h1>
-            <p>Open a file or ZIP, describe what matters and trace issues to specific lines. Review suggested changes before downloading your code.</p>
+            <p>From requirements to results, with evidence at every step. Check code, review changes and compare test outputs.</p>
             <div className="public-actions">
               <a className="button button-orange" href="/app/new-analysis">Start analyzing <ArrowUpRight aria-hidden="true" size={16} /></a>
-              <a className="studio-toggle" href="/app/new-analysis?sample=1">Try a sample</a>
+              <a className="studio-toggle" href="#how-it-works">Try a sample</a>
               <a className="public-text-link" href="/#how-it-works">How analysis works <ArrowRight aria-hidden="true" size={15} /></a>
             </div>
             <ul className="public-boundaries" aria-label="Analysis boundaries">
               <li><Braces aria-hidden="true" size={16} /> Static analysis by default</li>
               <li><LockKeyhole aria-hidden="true" size={16} /> Static checks do not run code</li>
-              <li><ShieldCheck aria-hidden="true" size={16} /> Source is not retained with results</li>
+              <li><ShieldCheck aria-hidden="true" size={16} /> Reports may include identifiers</li>
             </ul>
           </div>
           <aside className="studio-preview" aria-label="Example Python review">
-            <header>discount.py <span>Python</span></header>
-            <pre>{"1   price = 120\n"}<mark>2   if price &gt; 100</mark>{"\n3       print(price - 10)"}</pre>
-            <article><strong>Line 2 · Missing colon</strong><p>End the condition with a colon to open the indented block.</p><code>+ if price &gt; 100:</code></article>
+            <header>withdraw.py <span>Python</span></header>
+            <pre>{"1   def withdraw(balance, amount):\n"}<mark>2       return balance - amount</mark></pre>
+            <article><strong>Line 2 · Missing amount check</strong><p>Subtracting a negative amount increases the balance.</p><code>1,000 − (−100) = 1,100</code></article>
           </aside></div>
         </section>
 
@@ -58,8 +59,9 @@ export function LandingPage() {
             <article><strong>Limits of a clean result</strong><p>No findings means the enabled checks found no issues. Review changes and test your program before relying on it.</p></article>
           </div>
         </section>
+        <Questions/>
         <section className="public-cta">
-          <div className="public-wrap public-cta-inner"><div><p className="eyebrow">PROOFTEST AI</p><h2>Start with the code you want to understand.</h2></div><a className="button button-orange" href="/app">Open the workspace <ArrowUpRight aria-hidden="true" size={16} /></a></div>
+          <div className="public-wrap public-cta-inner"><div><p className="eyebrow">PROOFTEST</p><h2>Start with the code you want to understand.</h2></div><a className="button button-orange" href="/app">Open the workspace <ArrowUpRight aria-hidden="true" size={16} /></a></div>
         </section>
       </main>
       <SiteFooter />

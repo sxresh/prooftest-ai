@@ -14,6 +14,7 @@ export function RepairPanel({result,source,tested,tab,select,onSummary,locked,re
  const [shareBrief,setShareBrief]=useState(false);
  const context=useOutletContext<{session:SessionState}>();
  const [draft,setDraft]=useState(source);
+ const [previous,setPrevious]=useState<string|null>(null);
  const suggestion=useMemo(()=>source?propose(source,result.findings):source,[source,result.findings]);
  const [review,setReview]=useState<AnalysisResponse|null>(null);
  const [busy,setBusy]=useState("");
@@ -36,7 +37,7 @@ export function RepairPanel({result,source,tested,tab,select,onSummary,locked,re
  }
  useEffect(()=>{if(source)void checkAI()},[source]);
  const ready=["available","downloadable","downloading"].includes(availability);
- function change(text:string){setDraft(text);setReview(null);setMessage("");setOriginal(false);setCandidate("");setAdvice("")}
+ function change(text:string,manual=false){if(!manual)setPrevious(draft);setDraft(text);setReview(null);setMessage("");setOriginal(false);setCandidate("");setAdvice("")}
  async function perform(action:string,fn:()=>Promise<void>){
    setBusy(action);setMessage("");
    try{await fn()}catch(e){setMessage(e instanceof Error && e.name==="ApiRequestError"?e.message:action+" failed. Check your session, browser support and file size.")}
@@ -98,8 +99,8 @@ export function RepairPanel({result,source,tested,tab,select,onSummary,locked,re
    <h2>Working copy</h2>
    <p>{draft===source?"Original file. Edit a copy here or ask for a fix.":"You are working on a copy. Run tests to check your changes."}</p>
    {suggestion!==source && draft===source && <button className="studio-toggle" disabled={locked||!!busy} onClick={()=>{change(suggestion);setOriginal(true)}}>Preview suggested edits</button>}
-   <div className="pt-tools"><button disabled={locked||!!busy} onClick={()=>setOriginal(!original)}>{original?"Show editor":"Compare original"}</button><button disabled={locked||!!busy || source===draft} onClick={()=>change(source)}>Reset</button><strong>{original?"Original · read only":status}</strong></div>
-   {original ? <Suspense fallback={<p role="status">Loading comparison…</p>}><Comparison source={source} draft={draft} lang={language(name)}/></Suspense> : <textarea aria-label="Code draft" spellCheck={false} readOnly={original||locked||!!busy} value={original?source:draft} onChange={e=>change(e.target.value)}/> }
+   <div className="pt-tools"><button disabled={locked||!!busy} onClick={()=>setOriginal(!original)}>{original?"Show editor":"Compare original"}</button><button disabled={locked||!!busy || source===draft} onClick={()=>change(source)}>Restore original</button><button disabled={locked||!!busy||previous===null} onClick={()=>{if(previous!==null){change(previous);setPrevious(null)}}}>Undo draft change</button><strong>{original?"Original · read only":status}</strong></div>
+   {original ? <Suspense fallback={<p role="status">Loading comparison…</p>}><Comparison source={source} draft={draft} lang={language(name)}/></Suspense> : <textarea aria-label="Code draft" spellCheck={false} readOnly={original||locked||!!busy} value={original?source:draft} onChange={e=>change(e.target.value,true)}/> }
    {!original && <div className="pt-tools">
     <button className="pt-primary" disabled={locked||!!busy||!draft.trim()} onClick={()=>void perform("Recheck",verify)}>Check code again</button>
     <button disabled={locked||!!busy||!draft.trim()} onClick={()=>void perform("Download",async()=>saveReportBlob(new Blob([draft],{type:"text/plain;charset=utf-8"}),draft===source?name:file))}>Download {draft===source?name:file}</button>

@@ -130,7 +130,7 @@ export function AppShell() {
       <div className="app-main">
         <header className="app-topbar"><button aria-controls="app-sidebar" aria-expanded={menuOpen} aria-label={menuOpen ? "Close navigation" : "Open navigation"} className="sidebar-open-button" onClick={() => setMenuOpen(true)} ref={menuButtonRef}><Menu size={20} /></button><div className="breadcrumbs"><Link to="/app" onClick={()=>setMenuOpen(false)}>Workspace</Link><span className="crumb-slash">/</span><strong>{pageTitle}</strong></div><div className="topbar-right"><ThemeToggle /><button aria-label={signingOut ? "Signing out" : "Sign out"} className="topbar-logout" disabled={signingOut} onClick={() => void handleLogout()}><LogOut size={16} /><span>Sign out</span></button></div></header>
         <main className="app-content"><Outlet context={{ session }} /></main>
-        <footer className="app-footer"><span>ProofTest AI</span><span>Static analysis by default · Raw source is not retained with completed results.</span></footer>
+        <footer className="app-footer"><span>ProofTest</span><span>Static analysis by default · Raw source is not retained with completed results.</span></footer>
       </div>
     </div>
   );

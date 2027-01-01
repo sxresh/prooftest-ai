@@ -32,6 +32,9 @@ import {
   validateAnalysisInput,
 } from "../lib/analysisWorkspace";
 
+import {CheckPicker} from "../components/CheckPicker";
+import {supportsTestPlan, type CheckMode} from "../lib/checkModes";
+
 type AppOutletContext = { session: SessionState };
 
 export function AnalysisWorkspacePage() {
@@ -80,7 +83,11 @@ export function AnalysisWorkspacePage() {
   );
   const [plain, setPlain] = useState(typeof window === "undefined");
   const [skipped, setSkipped] = useState(0);
-  const [mode, setMode] = useState(true);
+  const [width,setWidth]=useState(60);
+  const [choice,setChoice] = useState<CheckMode>(repairSample || verificationSample ? "tests" : brief.trim() ? "rules" : "quick");
+  const available = supportsTestPlan(filename) && import.meta.env.MODE !== "static-preview";
+  const selected = choice === "tests" && !available ? "rules" : choice;
+  const mode = selected !== "quick";
   const checks = brief.split(/\r?\n/).filter((line) => line.trim());
   const [validationAttempted, setValidationAttempted] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -172,6 +179,10 @@ export function AnalysisWorkspacePage() {
     setValidationAttempted(true);
     setSubmissionError(null);
 
+    if (selected === "rules" && !checks.length) {
+      document.getElementById("brief")?.focus();
+      return setSubmissionError("Enter a requirement or choose Quick check.");
+    }
     if (mode && checks.length > 20)
       return setSubmissionError("Use up to 20 requirements.");
     if (hasValidationErrors) {
@@ -279,7 +290,7 @@ export function AnalysisWorkspacePage() {
       <div className="analysis-page-heading">
         <div>
           <h1 ref={pageHeadingRef} tabIndex={-1}>
-            New analysis
+            1 · Check your code
           </h1>
           <p>
             Paste code or drop a file here. For a ZIP, select one file to check.
@@ -290,7 +301,14 @@ export function AnalysisWorkspacePage() {
         </span>
       </div>
 
+        <CheckPicker value={selected} available={available} python={lang==="Python"}
+          busy={reading||isSubmitting} change={next=>{setChoice(next);clearPreviousResult()}}/>
+      {!project.length && <label className="editor-width">Editor width
+        <input type="range" min="45" max="70" value={width} onChange={event=>setWidth(Number(event.target.value))}/>
+        {width}%
+      </label>}
       <form
+        style={{"--editor-width":width+"%"} as React.CSSProperties}
         onDragOver={e=>{if(e.dataTransfer.types.includes("Files"))e.preventDefault()}}
         onDrop={e=>{if(!e.dataTransfer.types.includes("Files"))return;e.preventDefault();if(!reading&&!isSubmitting&&e.dataTransfer.files[0])void upload(e.dataTransfer.files[0])}}
         aria-busy={isSubmitting}
@@ -419,7 +437,7 @@ export function AnalysisWorkspacePage() {
                      handleSourceChange(discountExamples[lang]);
                      setTitle(title||"Discount calculator");
                      setBrief("Only subtract 10 when the price exceeds 100.\n99 => 99\n100 => 100\n101 => 91");
-                     setMode(true);
+                     setChoice("rules");
                    }}>Try a {lang} example</button>}
                 </div>
                 <button
@@ -493,8 +511,9 @@ export function AnalysisWorkspacePage() {
           <label htmlFor="project-name"><strong>Project name</strong> (optional)</label>
           <input id="project-name" maxLength={80} placeholder="e.g. Discount calculator" value={title} disabled={isSubmitting||reading} onChange={e=>{setTitle(e.target.value);clearPreviousResult()}}/>
           <small>For this session only. History uses your filename.</small>
+          {mode && <>
           <div className="studio-step">
-            <label htmlFor="brief">What should the code do? <span>Optional</span></label>
+            <label htmlFor="brief">What should the code do? <span>{selected==="rules"?"Required":"Optional"}</span></label>
           </div>
           <textarea id="brief" aria-label="Requirements" rows={4} maxLength={2000} disabled={isSubmitting || reading}
             value={brief} onChange={(event) => { setBrief(event.target.value); clearPreviousResult(); }}
@@ -506,24 +525,8 @@ export function AnalysisWorkspacePage() {
           <details className="review-options">
             <summary>Options and examples</summary>
             <p>Enter up to 20 lines. Use 120 =&gt; 110 for a test case. Use include: total or exclude: print( for exact text checks, including comments. Other lines are review notes.</p>
-          <div className="studio-step">
-            <label htmlFor="mode">What to check</label>
-            <select
-              id="mode"
-              value={mode ? "trace" : "static"}
-              disabled={isSubmitting || reading}
-              onChange={(e) => {
-                setMode(e.target.value === "trace");
-                clearPreviousResult();
-              }}
-            >
-              <option value="trace">
-                Code and requirements ({checks.length})
-              </option>
-              <option value="static">Code only</option>
-            </select>
-          </div>
           </details>
+          </>}
         </section>
         {submissionError && (
           <div className="analysis-error-banner">
@@ -566,7 +569,7 @@ export function AnalysisWorkspacePage() {
             type="submit"
             variant="primary"
           >
-            {isSubmitting ? "Analyzing…" : "Analyze " + (lang || "code")}
+            {isSubmitting ? "Checking code…" : selected==="tests" ? "Check code before testing" : mode ? "Check code and rules" : "Check code"}
           </Button>
         </div>
         {isSubmitting && (
@@ -608,10 +611,10 @@ export function AnalysisWorkspacePage() {
           </div>
           <button
             className="analysis-results-action"
-            onClick={() => navigate("/app/results")}
+            onClick={() => navigate("/app/results", {state:{reviewTests:selected==="tests"}})}
             type="button"
           >
-            View results <ArrowRight aria-hidden="true" size={15} />
+            {selected==="tests"?"Review test cases":"View results"} <ArrowRight aria-hidden="true" size={15} />
           </button>
         </section>
       )}
