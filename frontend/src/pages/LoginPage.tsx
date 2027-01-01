@@ -1,10 +1,17 @@
+import { useEffect, useState } from "react";
 import { ArrowLeft, ArrowUpRight, Braces, LockKeyhole, ShieldCheck } from "lucide-react";
 import { Link, useLocation, useSearchParams } from "react-router";
-import { loginUrl } from "../lib/api";
+import { githubAvailable, githubLoginUrl, loginUrl } from "../lib/api";
 import { Brand } from "../components/Brand";
 import { ThemeToggle } from "../components/ThemeToggle";
 
 export function LoginPage() {
+  const [github, setGithub] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    githubAvailable(controller.signal).then(setGithub).catch(() => {});
+    return () => controller.abort();
+  }, []);
   const [params] = useSearchParams();
   const expired = useLocation().state?.reason === "session";
   const loggedOut = params.get("logged_out") === "1";
@@ -22,11 +29,17 @@ export function LoginPage() {
         <section aria-labelledby="login-title" className="public-login-card">
           <span className="pt-login-icon"><ShieldCheck size={27}/></span>
           <h2 id="login-title">Sign in to ProofTest</h2>
-          <p>Sign in securely with your Google account.</p>
+          <p>{github ? "Choose the account you used before to see your history." : "Sign in securely with your Google account."}</p>
           {expired && !loggedOut && <p role="status">Your session ended. Sign in again to continue.</p>}
           {loggedOut && <div className="public-login-notice" role="status">You’ve been signed out securely.</div>}
           <a className="button button-orange public-google-button" href={loginUrl()}><GoogleGlyph /> Continue with Google <ArrowUpRight aria-hidden="true" size={16} /></a>
-          <p className="public-login-security"><LockKeyhole aria-hidden="true" size={14} /> Google handles your password.</p>
+          {github && (
+            <a className="button public-google-button" href={githubLoginUrl()}>
+              Continue with GitHub <ArrowUpRight aria-hidden="true" size={16} />
+            </a>
+          )}
+          {github && <p>GitHub sign-in creates a separate workspace. No repository access is requested.</p>}
+          <p className="public-login-security"><LockKeyhole aria-hidden="true" size={14} /> ProofTest never sees your password.</p>
           <details className="review-options"><summary>What Google shares</summary>
             <p>Your name and verified email can appear in My account. Google keeps your password private.</p>
           </details>

@@ -201,3 +201,7 @@ See FULL_HOSTING.md for open gates. No staging, commits or pushes.
 ## 2027-01-01 · Check workflow
 
 Frontend check modes: separate static checks, requirement notes/text matching and opt-in sandbox case review. Added a public guest walkthrough and FAQ. Checked npm run typecheck, npm run build, npm test (two focused tests in a partial checkout) and a mocked browser workflow at 390 and 1280px. No live OAuth, sandbox, deployment or full regression run.
+
+
+## GitHub sign-in
+Added optional GitHub OAuth with PKCE and a separate browser binding cookie. Google remains available. Local provider tests, Ruff and partial frontend typecheck/build passed. Live OAuth and deployment pending. Before rollout verify both providers, cancelled consent, replay rejection and workspace history isolation.

@@ -18,6 +18,7 @@ from backend.api.dependencies import (
     require_frontend_origin,
 )
 from backend.api.schemas import APIErrorResponse, CSRFTokenResponse
+from backend.security.github_oauth import GitHubError, GitHubOAuth
 from backend.security.google_oidc import GoogleOIDCError
 from backend.security.oidc_transactions import (
     OIDCTransactionError,
@@ -28,6 +29,22 @@ from backend.security.sessions import ABSOLUTE_LIFETIME
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
 
+@router.get("/providers")
+def providers() -> Response:
+    return JSONResponse(
+        {"github": GitHubOAuth.configured() is not None},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/github/login")
+def github_login(request: Request) -> Response:
+    provider = GitHubOAuth.configured()
+    if not provider:
+        return Response(status_code=404)
+    return _start(request, provider)
+
+
 @router.get(
     "/login",
     status_code=status.HTTP_302_FOUND,
@@ -36,10 +53,18 @@ router = APIRouter(prefix="/auth", tags=["authentication"])
 )
 def login(request: Request) -> Response:
     """Start Google OIDC using one persisted transaction and its binding cookie."""
+    return _start(request, None)
+
+
+def _start(request: Request, github: GitHubOAuth | None) -> Response:
     runtime = request.app.state.auth_runtime
     try:
         credentials = runtime.oidc_transactions.create_transaction()
-        authorization_url = runtime.google_oidc.build_authorization_url(credentials)
+        authorization_url = (
+            github.authorize(credentials.state, credentials.pkce_challenge)
+            if github
+            else runtime.google_oidc.build_authorization_url(credentials)
+        )
     except (SQLAlchemyError, GoogleOIDCError):
         error = APIErrorResponse(
             error={
@@ -58,7 +83,7 @@ def login(request: Request) -> Response:
         status_code=status.HTTP_302_FOUND,
     )
     response.set_cookie(
-        key=credentials.browser_binding_cookie_name,
+        key=credentials.browser_binding_cookie_name + ("_github" if github else ""),
         value=credentials.browser_binding_value,
         expires=credentials.expires_at,
         path="/",
@@ -112,7 +137,18 @@ def _clear_transaction_cookie(response: Response, cookie_name: str) -> Response:
     },
 )
 def callback(request: Request) -> Response:
-    """Consume one OIDC transaction, verify identity, then establish a session."""
+    return _finish(request, None)
+
+
+@router.get("/github/callback")
+def github_callback(request: Request) -> Response:
+    provider = GitHubOAuth.configured()
+    if not provider:
+        return Response(status_code=404)
+    return _finish(request, provider)
+
+
+def _finish(request: Request, github: GitHubOAuth | None) -> Response:
     request_id = str(uuid4())
     state_values = request.query_params.getlist("state")
     state = state_values[0] if len(state_values) == 1 else ""
@@ -126,6 +162,8 @@ def callback(request: Request) -> Response:
             None,
         )
 
+    if github:
+        cookie_name += "_github"
     binding_value = request.cookies.get(cookie_name, "")
     runtime = request.app.state.auth_runtime
     try:
@@ -183,10 +221,12 @@ def callback(request: Request) -> Response:
         )
 
     try:
-        identity = runtime.google_oidc.exchange_code_and_verify_identity(
-            code_values[0], transaction
+        identity = (
+            github.exchange(code_values[0], transaction.pkce_verifier)
+            if github
+            else runtime.google_oidc.exchange_code_and_verify_identity(code_values[0], transaction)
         )
-    except GoogleOIDCError:
+    except (GitHubError, GoogleOIDCError):
         return _callback_error(
             request_id,
             "authentication_provider_failed",
