@@ -7,6 +7,7 @@ const topics = {
     ["Do I need to write test code?", "For supported programs, enter input and expected output. Review the cases before approving execution.", "100 => 100 means that an input of 100 should return 100."],
   ],
   "Testing tools": [
+    ["Why is the sandbox unavailable?", "The test service could not return a usable result. Keep your draft open and retry once later. Static checks still work separately.", "If a price should be 90 and no output returns, the result is unverified. It does not count as a failed price calculation."],
     ["Which tools read my code?", "Python AST and Ruff inspect Python. Tree-sitter checks syntax and selected patterns in Java, C++, C, JavaScript, TypeScript and Go. These checks do not run your program.", "Ruff can flag an undefined name. It cannot decide which customers deserve a discount."],
     ["How are tests different?", "When available, sandbox tests run approved inputs and compare the output with your expectation. Modal processes code and inputs when configured.", "If the expected output is 100 and the program prints 90, that case fails."],
     ["How is ProofTest itself tested?", "The project uses pytest for backend tests and Playwright for browser flows. These tests cover ProofTest itself.", "A browser test can check whether History opens a saved report."],
@@ -25,13 +26,14 @@ const topics = {
 type Topic = keyof typeof topics;
 
 export function Questions(){
+  const [expanded,setExpanded]=useState<string | null>(null);
   const [topic,setTopic]=useState<Topic>("Getting started");
   return <section id="faq" className="public-wrap check-explainer" aria-labelledby="faq-heading">
     <h2 id="faq-heading">Questions about ProofTest</h2>
     <div className="topics">{(Object.keys(topics) as Topic[]).map(key=>
-      <button key={key} type="button" aria-pressed={key===topic} onClick={()=>setTopic(key)}>{key}</button>)}</div>
-    {topics[topic].map(([question,answer,example])=>
-      <details key={question} name="question"><summary>{question}</summary>
+      <button key={key} type="button" aria-pressed={key===topic} onClick={()=>{setTopic(key);setExpanded(null)}}>{key}</button>)}</div>
+    {topics[topic].map(([question,answer,example],index)=>
+      <details key={question} open={expanded===null ? index===0 : expanded===question}><summary onClick={e=>{e.preventDefault();setExpanded(e.currentTarget.parentElement?.hasAttribute("open") ? "" : question)}}>{question}</summary>
         <p>{answer}</p><p className="check-example"><b>Example</b>{example}</p>
       </details>)}
   </section>;

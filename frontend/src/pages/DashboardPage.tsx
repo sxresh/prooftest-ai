@@ -1,3 +1,4 @@
+import { Guide } from "../components/Guide";
 import {defaultFile,languages,language} from "../lib/repairs";
 import { useEffect, useState } from "react";
 import { ArrowRight, ArrowUpRight, Braces, FileCode2, LockKeyhole, ShieldCheck } from "lucide-react";
@@ -44,13 +45,14 @@ export function DashboardPage() {
           <FileCode2 aria-hidden="true" size={16} /> New analysis <ArrowUpRight aria-hidden="true" size={15} />
         </Link>
       </header>
+      <Guide/>
 
       {recent.status==="ready" && <div className="studio-stats">
         <article><span>Recent checks · last 5</span><strong>{recent.items.length}</strong></article>
         <article><span>Issues reported</span><strong>{recent.items.reduce((sum,item)=>sum+item.finding_count,0)}</strong></article>
         <article><span>Languages</span><strong>{new Set(recent.items.map(item=>language(item.filename)).filter(Boolean)).size}</strong></article>
       </div>}
-      <div className="quick-start"><div><strong>Try a guided example</strong><p>Check a discount calculation, then test the price at the cutoff.</p></div><Link to="/app/new-analysis?sample=repair">Open Python example →</Link></div>
+      <div className="quick-start"><div><strong>Try a Python example</strong><p>Check a discount calculator. Review five cases before choosing whether to run them.</p></div><Link to="/app/new-analysis?sample=repair">Open Python example →</Link></div>
       <section aria-labelledby="recent-analyses-title" className="dashboard-recent">
         <div className="dashboard-section-heading">
           <div><p className="eyebrow">HISTORY</p><h2 id="recent-analyses-title">Recent analyses</h2></div>

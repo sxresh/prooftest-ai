@@ -149,7 +149,9 @@ export function PythonVerification({
     } catch (e) {
       if (submitted === version.current)
         setError(
-          e instanceof ApiRequestError ? e.message : "Verification failed.",
+          e instanceof ApiRequestError && e.code === "sandbox_unavailable"
+            ? "Tests could not finish. No verified result. Keep this draft open and retry later. You can still review the static checks."
+            : e instanceof ApiRequestError ? e.message : "Verification failed.",
         );
     } finally {
       setWaiting("");

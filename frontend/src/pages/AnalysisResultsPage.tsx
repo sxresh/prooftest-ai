@@ -1,3 +1,4 @@
+import { Steps } from "../components/Guide";
 import {RequirementEvidence, SourceEvidence} from "../components/Evidence";
 import {traceRequirements} from "../lib/requirements";
 import type {TestSummary} from "../components/PythonVerification";
@@ -166,6 +167,7 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
 
   return (
     <div className="analysis-results-page">
+      <Steps current={tab==="Report" || tab==="Tests" ? 3 : tab==="Code" || tab==="Fix" ? 2 : 1}/>
       <div className="analysis-page-heading results-page-heading">
         <div>
           <p className="eyebrow">{showHistoryLink ? "SAVED ANALYSIS" : "ANALYSIS RESULTS"}</p>
@@ -178,7 +180,7 @@ export function AnalysisResultsPage({ response, showHistoryLink = false }: { res
         </div>
       </div>
 
-      <p className="eyebrow">{tab==="Report"?"4 · Results":tab==="Fix"||tab==="Code"?"3 · Fixes":tab==="Tests"?"4 · Test results":"2 · Issues"}</p>
+      <p className="eyebrow">{tab==="Report"?"4 · Results":tab==="Fix"||tab==="Code"?"3 · Fixes":tab==="Tests"?tests?.running?"Running tests":complete?"Test results":"Review test cases":"2 · Issues"}</p>
       <section ref={summaryRef} className="outcome-strip" aria-label="Check and test summary">
         <div><span>Static analysis · Original code</span><strong>{counts.all} {counts.all===1?"issue":"issues"} reported{partial?" · Partial check":""}</strong></div>
         <div aria-live="polite"><span>{tests?.improved?"Updated code":"Test results"}</span>

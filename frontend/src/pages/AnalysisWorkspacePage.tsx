@@ -1,3 +1,4 @@
+import { Guide, Steps } from "../components/Guide";
 import {discountExamples} from "../lib/workspaceExamples";
 import { lazy, Suspense } from "react";
 
@@ -287,10 +288,12 @@ export function AnalysisWorkspacePage() {
 
   return (
     <div className="analysis-workspace-page">
+      <Guide/>
+      <Steps current={0}/>
       <div className="analysis-page-heading">
         <div>
           <h1 ref={pageHeadingRef} tabIndex={-1}>
-            1 · Check your code
+            Check your code
           </h1>
           <p>
             Paste code or drop a file here. For a ZIP, select one file to check.
