@@ -5,6 +5,10 @@ from __future__ import annotations
 from hashlib import sha256
 from uuid import uuid4
 
+from fastapi import APIRouter, Depends, Request, status
+from fastapi.responses import JSONResponse, RedirectResponse, Response
+from sqlalchemy.exc import SQLAlchemyError
+
 from backend.api.dependencies import (
     SESSION_COOKIE_NAME,
     AuthenticatedPrincipal,
@@ -14,17 +18,13 @@ from backend.api.dependencies import (
     require_frontend_origin,
 )
 from backend.api.schemas import APIErrorResponse, CSRFTokenResponse
+from backend.security.github_oauth import GitHubError, GitHubOAuth
 from backend.security.google_oidc import GoogleOIDCError
 from backend.security.oidc_transactions import (
     OIDCTransactionError,
     browser_binding_cookie_name_from_state,
 )
 from backend.security.sessions import ABSOLUTE_LIFETIME
-from fastapi import APIRouter, Depends, Request, status
-from fastapi.responses import JSONResponse, RedirectResponse, Response
-from sqlalchemy.exc import SQLAlchemyError
-
-from backend.security.github_oauth import GitHubError, GitHubOAuth
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
