@@ -98,3 +98,7 @@ The full hosting template assumes a separately provisioned and reachable
 SSH worker. Free Render acceptance testing does not include that host or
 provider charges. Keep full and static configurations separate. Production
 identity keys must be provisioned independently of source control.
+
+## 2027-01-01 · Check workflow
+
+Test mode prepares cases only. Existing sandbox authorization and availability still apply. Free text is guidance, not executable proof. Guest mode uses illustrative public examples. Google remains the configured sign-in provider.

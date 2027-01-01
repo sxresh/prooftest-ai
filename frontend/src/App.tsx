@@ -1,3 +1,5 @@
+import {useEffect} from "react";
+import {useLocation} from "react-router";
 import {AccountPage} from "./pages/AccountPage";
 import { Navigate, Route, Routes } from "react-router";
 import { AppShell } from "./components/AppShell";
@@ -16,6 +18,11 @@ function NotFoundPage() {
 }
 
 export default function App() {
+  const {pathname}=useLocation();
+  useEffect(()=>{
+    const titles:Record<string,string>={"/":"Code checks and testing","/login":"Sign in","/app":"Workspace","/app/new-analysis":"Check code","/app/results":"Results","/app/history":"History","/how-it-works":"How it works"};
+    document.title=(titles[pathname] ?? "Code review")+" | ProofTest";
+  },[pathname]);
   return <AnalysisResultProvider><Routes>
       <Route path="/" element={<LandingPage />} />
       <Route path="/how-it-works" element={<HowItWorksPage />} />

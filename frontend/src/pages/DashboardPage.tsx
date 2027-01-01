@@ -102,7 +102,7 @@ export function AppPlaceholderPage({ title, milestone }: { title: string; milest
 
 export function SettingsPage() {
   return <div className="settings-page">
-    <header className="settings-heading"><p className="eyebrow">PREFERENCES</p><h1>Settings</h1><p>Manage the appearance of your ProofTest AI workspace.</p></header>
+    <header className="settings-heading"><p className="eyebrow">PREFERENCES</p><h1>Settings</h1><p>Manage the appearance of your ProofTest workspace.</p></header>
     <section aria-labelledby="appearance-section-title" className="settings-section">
       <div><h2 id="appearance-section-title">Appearance</h2><p>Your selection is saved on this device. System follows your operating system preference.</p></div>
       <ThemeControl />

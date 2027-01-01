@@ -197,3 +197,7 @@ Backend 744 passed, 67 skipped, 4 warnings. Frontend 182 passed. Typecheck,
 build, pip check, Ruff and isolated full image smoke checks passed.
 No live SSH authentication, production cloud settings or deployment verified.
 See FULL_HOSTING.md for open gates. No staging, commits or pushes.
+
+## 2027-01-01 · Check workflow
+
+Frontend check modes: separate static checks, requirement notes/text matching and opt-in sandbox case review. Added a public guest walkthrough and FAQ. Checked npm run typecheck, npm run build, npm test (two focused tests in a partial checkout) and a mocked browser workflow at 390 and 1280px. No live OAuth, sandbox, deployment or full regression run.

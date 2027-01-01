@@ -10,7 +10,10 @@ import { saveReportBlob } from "../lib/reportDownloads";
 import {buildPlan, behaviorRules, describeFailure, emptyRow, evidence, planWarning, type Evidence} from "../lib/verification";
 import { compareText } from "../lib/testPlan";
 
+import {testLabel} from "../lib/checkModes";
+
 export type TestSummary = {
+  summary:string;
   evidence:Evidence; before:Evidence; running:boolean; activity:string; count:number; passed:number; total:number;
   code:string; improved:boolean; baseline:number; extension:string;
 };
@@ -161,12 +164,13 @@ export function PythonVerification({
   const before=useMemo(()=>evidence(requirements,source,draft,plan,initial),[requirements,source,draft,plan,initial]);
   const activity=waiting || (repairing ? progress?.message || "Preparing a fix…" : "Running tests…");
   useLayoutEffect(()=>{
-    onSummary({evidence:report,before,running,activity,count:rows.length,passed,total:results.length,code:tested,
+    onSummary({summary:testLabel(results.map(r=>r.status),rows.length),evidence:report,before,running,activity,count:rows.length,passed,total:results.length,code:tested,
       improved:!!progress?.best.round,baseline,extension});
-  },[onSummary,report,before,running,activity,rows.length,passed,results.length,tested,progress,baseline,extension]);
+  },[onSummary,results,report,before,running,activity,rows.length,passed,results.length,tested,progress,baseline,extension]);
   return (
     <section className="python-tests" aria-label={label+" verification"}>
       <div className="case-heading">
+        <p>Review the expected output for each selected input. Static findings are separate from these test results.</p>
         <h3>Test cases · {rows.length} selected</h3>
         <button type="button" className="studio-toggle" onClick={()=>document.getElementById("test-options")?.focus()}>Go to run options ↓</button>
       </div>
@@ -202,7 +206,9 @@ export function PythonVerification({
             <p>{describeFailure(outcome,row.expected)}</p>
             <details><summary>Show exact values</summary><pre>{JSON.stringify({input:row.stdin,expected:row.expected,actual:outcome.stdout??null},null,2)}</pre></details>
           </aside>}
-          {outcome && progress?.best.round && initial[index] && <p className="before-output">Before: {initial[index].status} {JSON.stringify(initial[index].stdout)} → Now: {outcome.status}</p>}
+          {outcome && !!progress?.best.round && initial[index]?.status==="passed" && outcome.status==="mismatch" &&
+            <p role="status">Regression detected. This case passed before the change.</p>}
+          {outcome && !!progress?.best.round && initial[index] && <p className="before-output">Before: {initial[index].status} {JSON.stringify(initial[index].stdout)} → Now: {outcome.status}</p>}
           {plan.length>1 && <button type="button" className="studio-toggle" onClick={()=>update(plan.filter((_,j)=>i!==j))}>Remove case {i+1}</button>}
         </fieldset>
       })}
