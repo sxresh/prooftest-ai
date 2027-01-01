@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import time
@@ -124,8 +125,16 @@ async def exchange(raw):
             if status == 76:
                 raise WorkerBusy
             if status:
+                logging.getLogger(__name__).warning("sandbox: worker exit %d", status)
                 raise RuntimeError
-            return json.loads(reply)
+            try:
+                return json.loads(reply)
+            except (ValueError, RecursionError):
+                logging.getLogger(__name__).warning("sandbox: invalid worker response")
+                raise
+    except TimeoutError:
+        logging.getLogger(__name__).warning("sandbox: worker timeout")
+        raise
     finally:
         if proc.returncode is None:
             try:
@@ -163,6 +172,7 @@ async def _verify_admitted(job, language, user_id, request):
     for group in groups:
         raw, reply = await _dispatch(job, language, user_id, request, group, batch)
         if not isinstance(reply, dict) or reply.get("binding") != hashlib.sha256(raw).hexdigest():
+            logging.getLogger(__name__).warning("sandbox: invalid response binding")
             raise RuntimeError
         rows = reply.get("result") if batch else [reply.get("result")]
         if not isinstance(rows, list) or len(rows) != len(group):

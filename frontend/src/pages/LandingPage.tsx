@@ -17,7 +17,7 @@ export function LandingPage() {
   return (
     <div className="marketing-page public-product-page">
       <SiteNav />
-      {authFailed && <div className="auth-alert" role="status">Google sign-in wasn’t completed. You can try again whenever you’re ready. <a href="/login">Return to sign in</a></div>}
+      {authFailed && <div className="auth-alert" role="status">Sign-in wasn’t completed. You can try again whenever you’re ready. <a href="/login">Return to sign in</a></div>}
       <main>
         <section className="public-hero">
           <div className="public-wrap studio-hero"><div className="public-hero-content">
@@ -26,8 +26,8 @@ export function LandingPage() {
             <p>From requirements to results, with evidence at every step. Check code, review changes and compare test outputs.</p>
             <div className="public-actions">
               <a className="button button-orange" href="/app/new-analysis">Start analyzing <ArrowUpRight aria-hidden="true" size={16} /></a>
-              <a className="studio-toggle" href="#how-it-works">Try a sample</a>
-              <a className="public-text-link" href="/#how-it-works">How analysis works <ArrowRight aria-hidden="true" size={15} /></a>
+              <a className="studio-toggle" href="#how-it-works">How it works</a>
+              <a className="public-text-link" href="#faq">Questions & examples <ArrowRight aria-hidden="true" size={15} /></a>
             </div>
             <ul className="public-boundaries" aria-label="Analysis boundaries">
               <li><Braces aria-hidden="true" size={16} /> Static analysis by default</li>
@@ -43,6 +43,7 @@ export function LandingPage() {
         </section>
 
         <Workflow/>
+        <Questions/>
         <section id="technology" className="pt-section public-wrap">
           <p className="eyebrow">TECHNOLOGY</p><h2>What each check covers</h2>
           <div className="pt-grid">
@@ -59,7 +60,7 @@ export function LandingPage() {
             <article><strong>Limits of a clean result</strong><p>No findings means the enabled checks found no issues. Review changes and test your program before relying on it.</p></article>
           </div>
         </section>
-        <Questions/>
+
         <section className="public-cta">
           <div className="public-wrap public-cta-inner"><div><p className="eyebrow">PROOFTEST</p><h2>Start with the code you want to understand.</h2></div><a className="button button-orange" href="/app">Open the workspace <ArrowUpRight aria-hidden="true" size={16} /></a></div>
         </section>

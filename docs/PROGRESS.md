@@ -205,3 +205,6 @@ Frontend check modes: separate static checks, requirement notes/text matching an
 
 ## GitHub sign-in
 Added optional GitHub OAuth with PKCE and a separate browser binding cookie. Google remains available. Local provider tests, Ruff and partial frontend typecheck/build passed. Live OAuth and deployment pending. Before rollout verify both providers, cancelled consent, replay rejection and workspace history isolation.
+
+## Workspace guidance
+Added visible guide links, stage markers, expanded FAQ examples and sandbox error guidance. Tested public navigation locally at 360, 390 and 1280 px. Worker availability still needs live verification.
