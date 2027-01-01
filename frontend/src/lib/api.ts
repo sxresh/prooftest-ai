@@ -573,3 +573,10 @@ export async function runPythonTests(
   }
   return validate(await post<TestReport>("code-tests",{...payload,ticket}));
 }
+
+export const githubLoginUrl = () => `${apiBase}/auth/github/login`;
+
+export async function githubAvailable(signal: AbortSignal): Promise<boolean> {
+  const response = await fetch(`${apiBase}/auth/providers`, { signal, cache: "no-store" });
+  return response.ok && (await response.json()).github === true;
+}

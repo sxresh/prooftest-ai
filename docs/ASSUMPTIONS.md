@@ -102,3 +102,7 @@ identity keys must be provisioned independently of source control.
 ## 2027-01-01 · Check workflow
 
 Test mode prepares cases only. Existing sandbox authorization and availability still apply. Free text is guidance, not executable proof. Guest mode uses illustrative public examples. Google remains the configured sign-in provider.
+
+
+## Optional GitHub login
+Register a dedicated GitHub OAuth App with callback https://prooftest.in/auth/github/callback. Route /auth/* to the API. Set PROOFTEST_GITHUB_CLIENT_ID, PROOFTEST_GITHUB_CLIENT_SECRET (server secret manager only) and PROOFTEST_GITHUB_CALLBACK_URL to the matching configuration on every API instance. Restart and verify /auth/providers. Remove the secret and restart to disable. Only read:user is requested. GitHub numeric IDs are separate from Google identities. No automatic linking or repository access. Review privacy copy before activation.
